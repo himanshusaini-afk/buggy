@@ -7,6 +7,8 @@ tests check that by changing the code under it and seeing the verdict follow.
 
 from __future__ import annotations
 
+import contextlib
+import io
 import shutil
 import subprocess
 import sys
@@ -272,6 +274,77 @@ class TestSummary(StoreTestCase):
         self.store.mark_fixed(finding.id)
         self.record()
         self.assertEqual(self.store.summary()["regressed"], 1)
+
+
+class TestRecordAndReadAgree(unittest.TestCase):
+    """`--record` must write where `findings` and `recheck` look.
+
+    It did not. Recording resolved the root as the target file's own directory
+    while every reading command used `--root`, defaulting to the cwd. On a
+    package layout those differ, so `buggy investigate --record` printed a
+    finding id and `buggy findings` then reported nothing recorded, with the
+    database sitting unreachable inside the package being inspected.
+    """
+
+    def setUp(self):
+        # Resolved, because on macOS mkdtemp hands back /var/... while
+        # project_root_for resolves to /private/var/..., and the comparison
+        # below would fail on the symlink rather than on behaviour.
+        self.root = Path(tempfile.mkdtemp(prefix="buggy-root-")).resolve()
+        self.addCleanup(shutil.rmtree, self.root, ignore_errors=True)
+        # The target must NOT be at the root, or the bug cannot show.
+        package = self.root / "shoptools"
+        package.mkdir()
+        (package / "__init__.py").write_text("", encoding="utf-8")
+        self.target = package / "budget.py"
+        self.target.write_text(BUGGY, encoding="utf-8")
+
+    def _record(self, *extra):
+        from buggy.cli import main
+        # The report is still printed, so stdout is swallowed rather than left
+        # to drown the runner.
+        with contextlib.redirect_stdout(io.StringIO()):
+            return main([
+                "investigate", "budget_usage", "-f", str(self.target),
+                "--post", "math.isfinite(result)", "--record",
+                "--budget", "150", "--timeout", "1", "--json", *extra,
+            ])
+
+    def test_the_root_is_derived_by_walking_out_of_the_package(self):
+        self._record()
+        self.assertTrue(
+            (self.root / ".buggy" / "findings.db").exists(),
+            "the database belongs at the project root",
+        )
+        self.assertFalse(
+            (self.target.parent / ".buggy").exists(),
+            "nothing should be written inside the package being inspected",
+        )
+
+    def test_an_explicit_root_overrides_the_derived_one(self):
+        elsewhere = self.root / "store-here"
+        elsewhere.mkdir()
+        self._record("--root", str(elsewhere))
+        self.assertTrue((elsewhere / ".buggy" / "findings.db").exists())
+        self.assertFalse((self.root / ".buggy").exists())
+
+    def test_a_recorded_defect_is_visible_to_the_store_at_that_root(self):
+        self._record()
+        with Store(self.root) as store:
+            self.assertTrue(store.exists())
+            found = store.findings()
+            self.assertEqual(len(found), 1)
+            self.assertEqual(found[0].function, "budget_usage")
+
+    def test_derivation_does_not_depend_on_the_working_directory(self):
+        """The MCP server's cwd is wherever the client launched it, so the root
+        must not come from there."""
+        from buggy.store import project_root_for
+        self.assertEqual(project_root_for(self.target), self.root)
+        self.assertEqual(
+            project_root_for(self.root / "standalone.py"), self.root,
+            "a file outside any package keeps its own directory",
+        )
 
 
 if __name__ == "__main__":

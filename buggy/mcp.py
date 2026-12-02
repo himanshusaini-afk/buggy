@@ -43,7 +43,7 @@ from .inspection import (
 )
 from .prove import Config, investigate
 from .repair import propose
-from .store import Store
+from .store import Store, project_root_for
 
 SERVER_NAME = "buggy"
 
@@ -89,6 +89,12 @@ _BUDGET = {"type": "integer",
            "description": "Inputs to execute before giving up. Default 300."}
 _TIMEOUT = {"type": "number",
             "description": "Seconds allowed per call. Default 2."}
+_ROOT = {"type": "string",
+         "description": "Project root to record into, the directory holding "
+                        ".buggy/. Derived from the target file by default, "
+                        "walking out of any package it sits in, so it does not "
+                        "depend on this server's working directory. Pass it "
+                        "only to override that."}
 
 TOOLS: list[dict[str, Any]] = [
     {
@@ -130,6 +136,7 @@ TOOLS: list[dict[str, Any]] = [
                                    "Default false; a tool inspecting code "
                                    "should not write files uninvited.",
                 },
+                "root": _ROOT,
                 "receiver": {
                     "type": "string",
                     "description": "Expression building the object an instance "
@@ -369,7 +376,8 @@ def tool_investigate(args: dict[str, Any]) -> dict[str, Any]:
     )
     payload = _report_payload(report)
     if args.get("record") and report.certificate is not None:
-        with Store(path.parent) as store:
+        root = project_root_for(path, args.get("root"))
+        with Store(root) as store:
             finding, regression = store.record(
                 report.certificate,
                 preconditions=args.get("preconditions"),

@@ -159,7 +159,7 @@ interpreter internals.
 
 Useful flags: `--pre` / `--post` (repeatable), `--budget N` (inputs to execute,
 default 300), `--timeout S` (per call, default 2), `--determinism N`,
-`--json`, `--python PATH`.
+`--json`, `--python PATH`, `--record` with `--root PATH`.
 
 ### Methods
 
@@ -378,6 +378,17 @@ Recording is **opt-in** (`--record`), and the database lives at
 `.buggy/findings.db` in the project. A tool that inspects your code should not
 start writing files to it uninvited. Add `.buggy/` to your `.gitignore`, or
 commit it to share findings with the team.
+
+**Which directory is "the project"** is worked out from the target file, by
+walking up out of any package it sits in - the same rule Python uses to decide
+where a package begins. So `buggy investigate -f shoptools/pricing.py --record`
+records into `./.buggy/`, not into `shoptools/.buggy/`. Pass `--root` to choose
+a different directory, and the same value to `findings`, `recheck` and
+`export-tests`.
+
+Deriving it from the file rather than the working directory matters most for the
+MCP server, whose working directory is wherever the client launched it rather
+than the project it was asked about.
 
 ### As an MCP server
 

@@ -345,6 +345,37 @@ class TestMemoryTools(McpTestCase):
         self.assertEqual(payload["regressions"], 1)
         self.assertIn("failing again", payload["note"])
 
+    def test_record_is_visible_to_recall_when_the_file_is_in_a_package(self):
+        """The tests above keep the target at the project root, where the bug
+        this covers cannot appear.
+
+        Recording resolved the root as the target file's own directory, while
+        recall resolved it from `root` or the cwd. Those agree only for a file
+        sitting at the root. On any package layout - which is most real code -
+        a recorded defect went into the package's own directory and the very
+        next recall reported nothing known.
+        """
+        package = self.root / "shoptools"
+        package.mkdir()
+        (package / "__init__.py").write_text("", encoding="utf-8")
+        nested = package / "pricing.py"
+        nested.write_text("def ratio(a, b):\n    return a / b\n",
+                          encoding="utf-8")
+
+        payload, _ = self.session.call(
+            "buggy_investigate", function="ratio", file=str(nested),
+            budget=120, record=True, root=str(self.root))
+        self.assertIn("recorded", payload)
+
+        self.assertFalse(
+            (package / ".buggy").exists(),
+            "nothing should be written inside the package being inspected")
+
+        payload, _ = self.session.call("buggy_recall", root=str(self.root),
+                                       function="ratio")
+        self.assertEqual(payload["known"], 1)
+        self.assertEqual(payload["findings"][0]["reproduce"], "ratio(0, 0)")
+
 
 class TestErrorHandling(McpTestCase):
     def setUp(self):

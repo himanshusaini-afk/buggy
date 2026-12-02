@@ -28,6 +28,11 @@ Record a defect when it is worth re-checking later - a real bug in code that
 will be edited again. Do not record exploratory findings, and do not record on
 a hook that fires automatically.
 
+The database goes to the project root of the file, found by walking up out of
+its package. `buggy_recall` and `buggy_recheck` instead default to the current
+directory, so if those two differ - a monorepo with several packages, or a file
+outside the workspace - pass the same `root` to all three.
+
 ## Reading the history
 
 ```

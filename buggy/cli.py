@@ -27,7 +27,7 @@ from .inspection import (
 )
 from .prove import Config, investigate
 from .repair import propose
-from .store import Store, to_pytest
+from .store import Store, project_root_for, to_pytest
 from .models import Report
 
 # --- Presentation ---
@@ -225,7 +225,8 @@ def cmd_investigate(args: argparse.Namespace) -> int:
     )
     recorded = None
     if args.record and report.certificate is not None:
-        with Store(Path(args.file).resolve().parent) as store:
+        root = project_root_for(args.file, args.root)
+        with Store(root) as store:
             finding, regression = store.record(
                 report.certificate,
                 preconditions=args.pre, postconditions=args.post)
@@ -555,6 +556,10 @@ def build_parser() -> argparse.ArgumentParser:
     p_inv.add_argument("--record", action="store_true",
                        help="store a proven defect in .buggy/ so it can be "
                             "re-run later with 'buggy recheck'")
+    p_inv.add_argument("--root", default=None,
+                       help="project root to record into, the directory "
+                            "holding .buggy/. Derived from the target file by "
+                            "default, walking out of its package.")
     shared(p_inv)
     search_opts(p_inv)
     p_inv.set_defaults(handler=cmd_investigate)

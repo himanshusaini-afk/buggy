@@ -39,10 +39,48 @@ from typing import Any
 
 from .models import Certificate, OracleKind, Receiver, ReceiverKind
 
-__all__ = ["Store", "Finding", "RecheckResult", "DEFAULT_DIR"]
+__all__ = ["Store", "Finding", "RecheckResult", "DEFAULT_DIR",
+           "project_root_for"]
 
 DEFAULT_DIR = ".buggy"
 DB_NAME = "findings.db"
+
+
+def project_root_for(target: str | Path,
+                     explicit: str | Path | None = None) -> Path:
+    """Decide which directory owns the `.buggy/` for a given target file.
+
+    An explicit root always wins. Otherwise the target's own directory is used,
+    after walking up out of any package it sits in - the same rule Python uses
+    to decide where a package begins.
+
+    Both halves matter, and each was wrong at some point:
+
+    - Using the file's directory alone put the database *inside* the package
+      under inspection, where no reading command looked for it, so `--record`
+      reported an id and `buggy findings` then said nothing was recorded.
+    - Using the current directory alone is worse for the MCP server, whose cwd
+      is wherever the client happened to launch it rather than the project it
+      was asked about. It would scatter databases outside the project entirely.
+
+    Walking out of the package satisfies both: it is independent of cwd, and it
+    lands at the project root for a package layout while staying put for a
+    standalone script.
+    """
+    if explicit is not None:
+        return Path(explicit).resolve()
+
+    path = Path(target).resolve()
+    directory = path.parent if path.is_file() or path.suffix else path
+    # Bounded, so a tree full of __init__.py cannot walk to the filesystem root.
+    for _ in range(40):
+        if not (directory / "__init__.py").exists():
+            break
+        parent = directory.parent
+        if parent == directory:
+            break
+        directory = parent
+    return directory
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS findings (
