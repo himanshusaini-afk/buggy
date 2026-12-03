@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import math
+import shutil
+import tempfile
 import unittest
 from pathlib import Path
 
@@ -486,3 +488,57 @@ class TestRecordedBaseline(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestDomainObjectParameters(unittest.TestCase):
+    """A finding on a parameter that could not be built must say so.
+
+    Arguments cross a JSON pipe to the worker, so an instance of a project
+    class cannot be sent. The generated stand-in is the wrong type, every call
+    raises AttributeError, and the report used to present that as a defect with
+    generic advice about constraining parameter types - which is no help when
+    the type could not be constructed in the first place.
+    """
+
+    def setUp(self):
+        self.root = Path(tempfile.mkdtemp(prefix="buggy-domain-")).resolve()
+        self.addCleanup(shutil.rmtree, self.root, ignore_errors=True)
+        self.target = self.root / "mod.py"
+        self.target.write_text(
+            "from dataclasses import dataclass\n"
+            "\n"
+            "\n"
+            "@dataclass\n"
+            "class Hit:\n"
+            "    text: str\n"
+            "    score: float\n"
+            "\n"
+            "\n"
+            # Handles an empty list correctly on purpose, so the ONLY failure
+            # available is type confusion on the element type. A function that
+            # also broke on [] would be certified for that instead, and the
+            # weak-finding path would never be reached.
+            "def total_score(hits: list[Hit]) -> float:\n"
+            '    """Sum of the hit scores."""\n'
+            "    return sum(h.score for h in hits)\n",
+            encoding="utf-8",
+        )
+
+    def test_the_unbuildable_parameter_is_named_in_the_note(self):
+        report = investigate(self.target, "total_score", config=FAST)
+        self.assertEqual(report.status, "proven")
+        self.assertIsNotNone(report.note, "a weak finding must explain itself")
+        self.assertIn("hits", report.note)
+        self.assertIn("list[Hit]", report.note)
+        self.assertIn("type confusion", report.note)
+
+    def test_a_plain_parameter_gets_no_such_note(self):
+        """The note must not appear where the generator did its job."""
+        plain = self.root / "plain.py"
+        plain.write_text(
+            "def ratio(a: float, b: float) -> float:\n"
+            "    return a / b\n", encoding="utf-8")
+        report = investigate(plain, "ratio", config=FAST)
+        self.assertEqual(report.status, "proven")
+        if report.note:
+            self.assertNotIn("could not be constructed", report.note)

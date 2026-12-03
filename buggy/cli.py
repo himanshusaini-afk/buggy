@@ -28,7 +28,7 @@ from .inspection import (
 from .prove import Config, investigate
 from .repair import propose
 from .store import Store, project_root_for, to_pytest
-from .models import Report
+from .models import Certificate, OracleKind, Report
 
 # --- Presentation ---
 
@@ -305,7 +305,7 @@ def cmd_repair(args: argparse.Namespace) -> int:
     print(paint("bold", f"  Candidate fixes ({len(result.candidates)})"))
     print(paint("dim", "  " + "-" * 70))
     if not result.candidates:
-        print("  none: the trigger did not suggest a guard.")
+        print("  " + _no_candidates_reason(result.certificate))
         print()
         return 0
 
@@ -336,6 +336,33 @@ _STORE_STYLE = {"open": "red", "fixed": "green", "regressed": "red",
 
 def _store(args: argparse.Namespace) -> Store:
     return Store(Path(getattr(args, "root", ".")).resolve())
+
+
+def _no_candidates_reason(certificate: Certificate) -> str:
+    """Why no fix was offered, said usefully rather than tersely.
+
+    Patch strategies are derived from the value the certificate blames: a zero
+    divisor suggests guarding that parameter, an empty collection suggests
+    guarding its length. A timeout blames no value, so there is nothing to
+    derive a guard from, and inventing one would mean guessing at which
+    parameters make the loop stop advancing. Saying so is more use than
+    "no candidates".
+    """
+    if certificate.kind is OracleKind.TIMEOUT:
+        return (
+            "none. The call never finished, so there is no offending value to\n"
+            "  guard: the fix is in the loop or recursion itself. Look for a\n"
+            "  step that can fail to advance - a stride of zero, a bound that\n"
+            "  never moves - and constrain it where the arguments arrive."
+        )
+    if certificate.kind is OracleKind.NONDETERMINISM:
+        return (
+            "none. The same input gave different answers, which is a design\n"
+            "  question rather than a missing guard: inject the clock, the\n"
+            "  random source or the iteration order so the function is a\n"
+            "  function of its arguments."
+        )
+    return "none: the trigger did not suggest a guard."
 
 
 def cmd_findings(args: argparse.Namespace) -> int:

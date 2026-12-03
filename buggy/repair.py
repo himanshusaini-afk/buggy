@@ -415,12 +415,61 @@ class RepairResult:
         return [(p, e) for p, e in self.candidates if e.verdict == "verified"]
 
 
+def _one_of_type(observed: Any) -> Any:
+    """A one-element value of the same type as `observed`.
+
+    The type is matched so the sibling exercises the same code path: handing a
+    string function a list would fail for its own reasons and be discarded by
+    screening, wasting the slot.
+    """
+    if isinstance(observed, str):
+        return "a"
+    if isinstance(observed, tuple):
+        return (0.0,)
+    if isinstance(observed, dict):
+        return {"a": 0.0}
+    if isinstance(observed, (set, frozenset)):
+        return {0.0}
+    return [0.0]
+
+
+def _two_of_type(observed: Any) -> Any:
+    """A two-element value of the same type as `observed`.
+
+    Length 2 is the next boundary after 1: a window of three, or an index of
+    [2], survives both shorter cases.
+    """
+    if isinstance(observed, str):
+        return "ab"
+    if isinstance(observed, tuple):
+        return (0.0, 1.0)
+    if isinstance(observed, dict):
+        return {"a": 0.0, "b": 1.0}
+    if isinstance(observed, (set, frozenset)):
+        return {0.0, 1.0}
+    return [0.0, 1.0]
+
+
 def _same_class_values(shape: TriggerShape) -> tuple[Any, ...]:
     """Other values that break a function the same way this one did."""
     if shape.kind == "zero":
         return (0, 0.0, -0.0)
     if shape.kind == "empty":
-        return ([], "", {}, ())
+        # Other empty values, and then the lengths just above empty.
+        #
+        # The near-boundary ones matter more than they look. A fault reached
+        # through an empty collection usually survives one element: pairwise
+        # work (`zip(xs, xs[1:])`), `xs[1]`, or a window wider than the input
+        # all still fail at length 1. Offering only other empties let a guard
+        # of `len(xs) == 0` fix every sibling, so `busiest_gap` earned a
+        # `verified` verdict while `busiest_gap([5])` still raised.
+        #
+        # These are candidates, not conclusions. `_screen_siblings` runs each
+        # against the unpatched source and discards any that do not fail the
+        # same way, so a function that genuinely handles length 1 loses them
+        # again and its verdict is unaffected.
+        return ([], "", {}, (),
+                _one_of_type(shape.value), _two_of_type(shape.value))
     if shape.kind == "none":
         return (None,)
     if shape.kind == "non_finite":

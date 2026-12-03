@@ -160,3 +160,56 @@ class TestBindings(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestAttributeProbing(unittest.TestCase):
+    """`hasattr` is allowed; `getattr` deliberately is not.
+
+    Checking whether a returned object carries a field is an ordinary thing to
+    want from a postcondition, and without it there was no way to write one
+    about a function returning a domain object. Handing back the attribute
+    itself is a different matter: `getattr(x, '__class__')` is a step away from
+    the import machinery, which is what the attribute allow-list exists to
+    prevent.
+    """
+
+    def evaluate(self, expr, names=(), args=(), result=None):
+        condition = compile_condition(expr)
+        bindings = build_bindings(names, list(args), result, include_result=True)
+        return condition.evaluate(bindings)
+
+    def test_hasattr_is_available(self):
+        class Hit:
+            score = 0.5
+
+        self.assertIs(
+            self.evaluate("hasattr(result, 'score')", result=Hit()).verdict,
+            Verdict.TRUE,
+        )
+        self.assertIs(
+            self.evaluate("hasattr(result, 'missing')", result=Hit()).verdict,
+            Verdict.FALSE,
+        )
+
+    def test_hasattr_combines_with_a_none_check(self):
+        """The shape a function returning `T | None` actually needs."""
+        self.assertIs(
+            self.evaluate("result is None or hasattr(result, 'score')",
+                          result=None).verdict,
+            Verdict.TRUE,
+        )
+
+    def test_getattr_is_still_refused(self):
+        """Refused at evaluation, with the name said out loud.
+
+        Not a syntax error: `getattr` is a plain name, and an unbound name is
+        caught when the condition runs. What matters is that it is reported as
+        unevaluable rather than quietly treated as satisfied.
+        """
+        outcome = self.evaluate("getattr(result, 'score') > 0", result=1)
+        self.assertIs(outcome.verdict, Verdict.UNEVALUABLE)
+        self.assertIn("getattr", outcome.reason)
+
+    def test_dunder_access_is_still_refused(self):
+        with self.assertRaises(SpecSyntaxError):
+            compile_condition("result.__class__ is not None")

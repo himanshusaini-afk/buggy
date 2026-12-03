@@ -32,6 +32,7 @@ from .generate import (
     generate_arguments,
     ordinary_arguments,
     required_keyword_arguments,
+    unsynthesisable_parameters,
 )
 from .inspection import (
     SourceSyntaxError,
@@ -51,6 +52,7 @@ from .models import (
     SEVERITY_NORMAL,
     Certificate,
     ClassInfo,
+    SEVERITY_TYPE_CONFUSION,
     ExecResult,
     FunctionInfo,
     OracleKind,
@@ -487,6 +489,33 @@ def investigate(
             executor.close()
 
 
+def _weak_finding_note(violation: Violation, signature: Signature) -> str | None:
+    """The explanation attached to a finding that is weak, and why.
+
+    Type confusion on a parameter annotated with a project class is worth
+    naming specifically. The generic advice says to constrain the parameter
+    types, which is no help when the real problem is that the generator could
+    not build the type at all: arguments cross a JSON pipe to the worker and an
+    instance does not survive it, so the call was made with a stand-in of the
+    wrong type and the AttributeError says nothing about the function.
+    """
+    if violation.severity != SEVERITY_TYPE_CONFUSION:
+        return violation.advice
+
+    unbuildable = unsynthesisable_parameters(signature)
+    if not unbuildable:
+        return violation.advice
+
+    named = ", ".join(f"{name} ({annotation})" for name, annotation in unbuildable)
+    return (
+        f"this is type confusion, not a defect in the function: "
+        f"{named} could not be constructed, so the call was made with a "
+        f"stand-in of the wrong type. To cover it properly, call the function "
+        f"from a test with real objects, or investigate a function that takes "
+        f"plain values."
+    )
+
+
 def _search(
     executor: Executor,
     target: str,
@@ -634,7 +663,7 @@ def _search(
             report.certificate = certificate
             report.receiver = best_receiver
             report.status = "proven"
-            report.note = best.advice
+            report.note = _weak_finding_note(best, signature)
         elif why:
             report.note = why
 

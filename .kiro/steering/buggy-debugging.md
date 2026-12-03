@@ -70,7 +70,8 @@ buggy_repair({ function: "apply_discount", file: "src/pricing.py" })
 Each candidate patch is verified by execution and carries a verdict:
 
 - `verified` - fixes the proven trigger, breaks none of the inputs that worked,
-  and generalises to similar inputs
+  and still holds on inputs near the trigger, including the lengths just
+  above an empty collection
 - `overfit` - fixes only the exact trigger
 - `rejected` - does not parse, or breaks working inputs
 
@@ -97,7 +98,10 @@ loosen a precondition and try again.
 
 Conditions are **Python expressions**. Parameter names are in scope;
 postconditions also see `result`. The `math` module and common builtins (`len`,
-`abs`, `min`, `max`, `sum`, `all`, `any`, `isinstance`, `sorted`) are available.
+`abs`, `min`, `max`, `sum`, `all`, `any`, `isinstance`, `hasattr`, `sorted`)
+are available. A condition about a returned *object* is reported as unchecked
+rather than guessed at: the value crosses a pipe between processes, and only
+what JSON can carry arrives intact.
 JavaScript syntax is reported as an error, not silently ignored.
 
 Infer specifications from the code:

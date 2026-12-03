@@ -77,6 +77,11 @@ _SAFE_BUILTINS: dict[str, Any] = {
     "bytes": bytes, "complex": complex, "dict": dict, "divmod": divmod,
     "enumerate": enumerate, "filter": filter, "float": float,
     "frozenset": frozenset, "int": int, "isinstance": isinstance,
+    # hasattr, but deliberately not getattr: hasattr answers a yes/no question
+    # about a name, while getattr hands back the attribute itself, which is a
+    # route from any object to its class and on to the import machinery. The
+    # attribute allow-list below exists to close exactly that path.
+    "hasattr": hasattr,
     "issubclass": issubclass, "len": len, "list": list, "map": map,
     "max": max, "min": min, "pow": pow, "range": range, "reversed": reversed,
     "round": round, "set": set, "sorted": sorted, "str": str, "sum": sum,

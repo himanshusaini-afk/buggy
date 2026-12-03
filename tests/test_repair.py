@@ -8,6 +8,8 @@ Nothing here produces a score.
 
 from __future__ import annotations
 
+import shutil
+import tempfile
 import unittest
 from pathlib import Path
 
@@ -251,3 +253,69 @@ class TestNothingIsWritten(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestEmptyGuardGenerality(unittest.TestCase):
+    """A guard on emptiness must be judged against lengths just above empty.
+
+    Offering only other empty values as siblings let `len(xs) == 0` fix all of
+    them, so a pairwise function earned `verified` while one element still
+    raised. The near-boundary siblings are candidates only: `_screen_siblings`
+    discards any that do not fail the same way in the original, so a function
+    that genuinely handles length 1 is unaffected.
+    """
+
+    def setUp(self):
+        self.root = Path(tempfile.mkdtemp(prefix="buggy-generality-")).resolve()
+        self.addCleanup(shutil.rmtree, self.root, ignore_errors=True)
+
+    def _verdicts(self, source, function):
+        target = self.root / "mod.py"
+        target.write_text(source, encoding="utf-8")
+        report = investigate(target, function, config=FAST)
+        self.assertIsNotNone(report.certificate, f"{function} was not proven")
+        result = propose(target, function, certificate=report.certificate,
+                         timeout=1.0)
+        return {patch.summary: evidence.verdict
+                for patch, evidence in result.candidates}
+
+    def test_a_guard_that_leaves_one_element_broken_is_overfit(self):
+        """`zip(xs, xs[1:])` is empty for one element as well as for none, so
+        an emptiness guard is not enough."""
+        source = (
+            "def widest_gap(values: list[float]) -> float:\n"
+            '    """Largest gap between consecutive values."""\n'
+            "    ordered = sorted(values)\n"
+            "    return max(b - a for a, b in zip(ordered, ordered[1:]))\n"
+        )
+        verdicts = self._verdicts(source, "widest_gap")
+        self.assertTrue(verdicts, "no candidates were produced")
+        self.assertNotIn(
+            "verified", verdicts.values(),
+            f"an emptiness guard cannot be verified here: {verdicts}",
+        )
+
+    def test_a_guard_that_does_generalise_is_still_verified(self):
+        """The regression guard for the change above: `mean` is fine at length
+        one, so its emptiness guard must keep its verdict."""
+        source = (
+            "def mean(values: list[float]) -> float:\n"
+            '    """Arithmetic mean."""\n'
+            "    return sum(values) / len(values)\n"
+        )
+        verdicts = self._verdicts(source, "mean")
+        self.assertIn(
+            "verified", verdicts.values(),
+            f"a complete emptiness guard must stay verified: {verdicts}",
+        )
+
+    def test_the_string_case_uses_string_siblings(self):
+        """A fault on an empty string must be probed with short strings, not
+        short lists, or the sibling fails for its own reasons."""
+        source = (
+            "def initial(name: str) -> str:\n"
+            '    """First letter."""\n'
+            "    return name.split()[0][0]\n"
+        )
+        verdicts = self._verdicts(source, "initial")
+        self.assertTrue(verdicts, "no candidates were produced")

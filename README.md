@@ -121,8 +121,24 @@ that did need it was removed; see [History](#history).
 
 Conditions are Python expressions. Your parameter names are in scope, and
 postconditions also see `result`. The `math` module and the common builtins
-(`len`, `abs`, `min`, `max`, `sum`, `all`, `any`, `isinstance`, `sorted`, ...) are
-available.
+(`len`, `abs`, `min`, `max`, `sum`, `all`, `any`, `isinstance`, `hasattr`,
+`sorted`, ...) are available. `getattr` is not: it hands back the attribute
+itself, which is a route from any object to its class and on to the import
+machinery, while `hasattr` only answers yes or no.
+
+**A condition about a returned object has a limit worth knowing.** The value
+travels from the worker process as JSON, so anything JSON cannot carry arrives
+as a flagged stand-in and the condition is reported as *not checked* rather
+than evaluated against a lossy copy:
+
+```
+! postcondition not checked: hasattr(result, "v")
+    return value of type Box could not be transferred for inspection
+```
+
+So `result is None or hasattr(result, "severity")` is useful for telling
+`None` from not-None, and cannot inspect the object's fields. Assert those in a
+test, where the real object is in hand.
 
 ```bash
 buggy investigate apply_discount -f pricing.py \
@@ -303,10 +319,19 @@ affordable because a call costs ~0.015 ms:
    correctly" excludes inputs that returned a value violating a stated
    postcondition, and inputs your preconditions exclude: a patch must not be
    blamed for changing behaviour on a call you said would never happen.
-4. **Does it generalise?** Inputs sharing the trigger's shape (the same zero
-   denominator with different numerators, other empty collections) are
-   generated, screened to keep only those that fail the same way in the
-   original, and must be handled too.
+4. **Does it generalise?** Inputs sharing the trigger's shape are generated,
+   screened to keep only those that fail the same way in the original, and
+   must be handled too: the same zero denominator with different numerators,
+   other empty collections, and for an emptiness fault **the lengths just above
+   empty**.
+
+   That last one is load-bearing. A fault reached through an empty collection
+   usually survives one element - pairwise work such as
+   `zip(xs, xs[1:])`, an `xs[1]`, a window wider than the input - so a guard of
+   `len(xs) == 0` fixes the trigger and leaves the defect. Probing only other
+   empty values let exactly that patch earn `verified`. Screening keeps this
+   honest in the other direction: a function that genuinely handles length 1
+   loses those siblings again and its verdict is unaffected.
 
 Question 4 is the honest overfitting check. A patch that special-cases the one
 input that caught it passes 1-3 and fails here, on evidence rather than on a
@@ -596,6 +621,25 @@ Not written yet, and not implied anywhere in the output:
 - **resources and prompts** over MCP. `resources/list` and `prompts/list`
   answer with empty lists so clients that probe them do not error, but nothing
   is exposed that way.
+- **arguments of your own classes.** A parameter annotated `list[Hit]`, where
+  `Hit` is a class in your project, gets a stand-in of the wrong type, because
+  arguments cross a JSON pipe to the worker and an instance does not survive
+  it. Every call then raises `AttributeError`, which says nothing about the
+  function. This is **named in the result** rather than presented as a defect:
+
+  ```
+  note  this is type confusion, not a defect in the function: hits (list[Hit])
+        could not be constructed, so the call was made with a stand-in of the
+        wrong type.
+  ```
+
+  The same boundary is why a postcondition about a returned object is reported
+  as not checked. Covering these properly means moving specification evaluation
+  into the worker so live objects never have to be transferred, which is a
+  larger change than it looks and is not done.
+- **a fix for a timeout.** Patch strategies are derived from the value the
+  certificate blames; a timeout blames no value, so none is offered and the
+  report says why rather than guessing which parameters stop a loop advancing.
 - **async functions** - refused with a reason; the worker has no event loop.
 - **special methods** - `__init__`, `__add__` and the rest are refused; their
   calling conventions vary too much to guess at.

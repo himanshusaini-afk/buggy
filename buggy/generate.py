@@ -22,6 +22,7 @@ __all__ = [
     "required_keyword_arguments",
     "generate_arguments",
     "ordinary_arguments",
+    "unsynthesisable_parameters",
     "values_for_annotation",
 ]
 
@@ -244,6 +245,67 @@ def values_for_annotation(annotation: str | None) -> list[Any]:
     if optional and None not in values:
         values.insert(0, None)
     return values
+
+
+_KNOWN_ELEMENTS = frozenset({
+    "int", "float", "complex", "str", "bytes", "bool", "none", "nonetype",
+    "any", "object", "",
+})
+
+
+def _element_of(key: str) -> str | None:
+    """The element type inside a single-argument generic, if there is one.
+
+    ``list[Hit]`` yields ``hit``; ``list`` and ``dict[str, int]`` yield None,
+    the latter because a mapping's values are not what gets passed in.
+    """
+    if "[" not in key or not key.endswith("]"):
+        return None
+    outer, inner = key.split("[", 1)
+    if outer not in ("list", "sequence", "iterable", "tuple", "set",
+                     "frozenset"):
+        return None
+    inner = inner[:-1]
+    return inner if inner and "," not in inner else None
+
+
+def unsynthesisable_parameters(signature: Signature) -> list[tuple[str, str]]:
+    """Parameters whose annotation names a type this module cannot build.
+
+    A domain type - usually a dataclass or a plain class from the project under
+    inspection - cannot be constructed here, because arguments cross a JSON
+    pipe to the worker and an instance does not survive that. So the generated
+    value is a stand-in of the wrong type, every call raises `AttributeError`,
+    and the finding is type confusion that tells the reader nothing.
+
+    This does not change what is generated. It reports which parameters are
+    affected, so the result can say why it is weak instead of presenting the
+    noise as a defect.
+
+    @returns (parameter name, annotation as written) pairs.
+    """
+    out: list[tuple[str, str]] = []
+    for param in signature.callable_parameters:
+        if param.annotation is None:
+            continue
+        key, _ = _normalise(param.annotation)
+        if key in _SCALARS or key in _SEQUENCES:
+            continue
+        if key.startswith(("dict", "mapping")):
+            continue
+        if key in ("any", "object", ""):
+            continue
+
+        element = _element_of(key)
+        if element is not None:
+            if element not in _KNOWN_ELEMENTS:
+                out.append((param.name, param.annotation))
+            continue
+        if key.startswith(("list", "sequence", "iterable", "tuple", "set",
+                           "frozenset")):
+            continue
+        out.append((param.name, param.annotation))
+    return out
 
 
 # --- Choosing unremarkable values ---

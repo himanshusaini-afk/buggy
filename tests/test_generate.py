@@ -9,6 +9,7 @@ import unittest
 from buggy.generate import (
     MAX_COMBINATIONS,
     generate_arguments,
+    unsynthesisable_parameters,
     values_for_annotation,
 )
 from buggy.models import Parameter, ParamKind, Signature
@@ -199,3 +200,46 @@ class TestScheduling(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestUnsynthesisableParameters(unittest.TestCase):
+    """Naming the parameters that cannot be built, rather than pretending.
+
+    A parameter annotated with a project class gets a stand-in of the wrong
+    type, because arguments cross a JSON pipe to the worker and an instance
+    does not survive it. Every call then raises AttributeError and the finding
+    is noise. Detecting it is what lets the report say so.
+    """
+
+    def test_a_project_class_is_reported(self):
+        self.assertEqual(unsynthesisable_parameters(_signature("Hit")),
+                         [("p0", "Hit")])
+
+    def test_a_list_of_a_project_class_is_reported(self):
+        self.assertEqual(unsynthesisable_parameters(_signature("list[Hit]")),
+                         [("p0", "list[Hit]")])
+
+    def test_builtin_annotations_are_not_reported(self):
+        signature = _signature("int", "float", "str", "list[float]",
+                               "dict[str, int]", "bool", "list[str]", "bytes")
+        self.assertEqual(unsynthesisable_parameters(signature), [])
+
+    def test_optional_builtins_are_not_reported(self):
+        signature = _signature("int | None", "list[str] | None",
+                               "Optional[float]")
+        self.assertEqual(unsynthesisable_parameters(signature), [])
+
+    def test_an_unannotated_parameter_is_not_reported(self):
+        """Absent annotations fall back to the mixed corpus, which is a real
+        attempt rather than a wrong-typed stand-in."""
+        self.assertEqual(unsynthesisable_parameters(_signature(None)), [])
+
+    def test_a_bare_container_is_not_reported(self):
+        """`list` with no element type still gets a usable corpus."""
+        self.assertEqual(
+            unsynthesisable_parameters(_signature("list", "dict", "tuple")), [])
+
+    def test_several_are_all_named(self):
+        signature = _signature("Hit", "int", "list[Event]")
+        self.assertEqual(unsynthesisable_parameters(signature),
+                         [("p0", "Hit"), ("p2", "list[Event]")])
