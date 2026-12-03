@@ -168,7 +168,7 @@
     <div class="stat reveal" data-reveal-delay="1"><b><span class="count" data-to="3">0</span></b><span>proof pillars</span></div>
     <div class="stat reveal" data-reveal-delay="2"><b><span class="count" data-to="7">0</span></b><span>CLI commands</span></div>
     <div class="stat reveal" data-reveal-delay="3"><b><span class="count" data-to="6">0</span></b><span>MCP tools</span></div>
-    <div class="stat reveal" data-reveal-delay="4"><b><span class="count" data-to="233">0</span></b><span>tests in the suite</span></div>
+    <div class="stat reveal" data-reveal-delay="4"><b><span class="count" data-to="254">0</span></b><span>tests in the suite</span></div>
   </div>
 </section>
 
@@ -387,7 +387,7 @@
       <article class="pillar reveal" data-reveal-delay="3">
         <span class="pillar__n">04</span>
         <h3>Does it generalise?</h3>
-        <p>Fresh inputs of the same shape are generated and run against the fix.</p>
+        <p>Inputs of the same shape are generated and run against the fix &mdash; including the lengths just above empty, so a guard on <code>len(xs) == 0</code> cannot pass while one element still breaks.</p>
       </article>
     </div>
 
@@ -709,6 +709,8 @@ buggy investigate apply_discount -f src/pricing.py --post <span class="s">'resul
           <li><strong>Any language but Python.</strong> A <code>.ts</code> file is refused, not guessed at</li>
           <li><strong>A sandbox.</strong> The boundary is an OS child process with CPU and file-size caps — there is no filesystem, network or syscall restriction</li>
           <li><strong>A hard memory cap on macOS.</strong> <code>RLIMIT_AS</code> cannot be lowered there, so limits are reported rather than assumed</li>
+          <li><strong>Arguments of your own classes.</strong> A parameter annotated <code>list[Hit]</code> gets a stand-in of the wrong type, because arguments cross a JSON pipe to the worker and an instance does not survive it. The result names this rather than presenting the <code>AttributeError</code> as a defect</li>
+          <li><strong>A fix for a timeout.</strong> Patch strategies come from the value the certificate blames, and a timeout blames none, so the report says where to look instead of guessing</li>
           <li><strong>Async functions.</strong> Refused with a reason; the worker has no event loop</li>
           <li><strong>Special methods.</strong> <code>__init__</code>, <code>__add__</code> and the rest are refused — their calling conventions vary too much to guess</li>
           <li><strong>Defects needing several calls on one object.</strong> The receiver is rebuilt per call, which is what makes reproducibility sound</li>
