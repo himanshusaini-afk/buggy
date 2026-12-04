@@ -505,7 +505,9 @@ def _siblings(
         annotation = None
         if sig is not None and index < len(sig.parameters):
             annotation = sig.parameters[index].annotation
-        return [v for v in values_for_annotation(annotation) if _plausible(v)][:5]
+        typevars = sig.typevars if sig is not None else frozenset()
+        return [v for v in values_for_annotation(annotation, typevars)
+                if _plausible(v)][:5]
 
     same_class = _same_class_values(shape)
 

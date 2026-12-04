@@ -215,16 +215,28 @@ def _normalise(annotation: str) -> tuple[str, bool]:
     return lowered, optional
 
 
-def values_for_annotation(annotation: str | None) -> list[Any]:
+def values_for_annotation(annotation: str | None,
+                          typevars: frozenset[str] = frozenset()) -> list[Any]:
     """Candidate values for one parameter.
 
     Unknown and absent annotations both fall through to the mixed set: a wrong
     guess from a half-understood annotation is worse than admitting ignorance.
+
+    @param typevars: names bound to a type variable in the target's module. A
+        type variable is a wildcard rather than a type, so it is treated the
+        same as no annotation. Without this, `_T` was read as a project class
+        and drew the narrow probe corpus meant for one.
     """
     if annotation is None:
         return _mixed()
 
     key, optional = _normalise(annotation)
+    if key in {t.lower() for t in typevars}:
+        return _mixed()
+    element = _element_of(key)
+    if element is not None and element in {t.lower() for t in typevars}:
+        # `list[_T]`: the container is known, the element type is not.
+        return list(_float_lists())
 
     if key in _SCALARS:
         values = list(_SCALARS[key]())
@@ -284,11 +296,16 @@ def unsynthesisable_parameters(signature: Signature) -> list[tuple[str, str]]:
 
     @returns (parameter name, annotation as written) pairs.
     """
+    lowered = {t.lower() for t in signature.typevars}
     out: list[tuple[str, str]] = []
     for param in signature.callable_parameters:
         if param.annotation is None:
             continue
         key, _ = _normalise(param.annotation)
+        # A type variable is a wildcard, so there is nothing to complain about:
+        # it gets the same corpus as an unannotated parameter.
+        if key in lowered:
+            continue
         if key in _SCALARS or key in _SEQUENCES:
             continue
         if key.startswith(("dict", "mapping")):
@@ -298,7 +315,7 @@ def unsynthesisable_parameters(signature: Signature) -> list[tuple[str, str]]:
 
         element = _element_of(key)
         if element is not None:
-            if element not in _KNOWN_ELEMENTS:
+            if element not in _KNOWN_ELEMENTS and element not in lowered:
                 out.append((param.name, param.annotation))
             continue
         if key.startswith(("list", "sequence", "iterable", "tuple", "set",
@@ -359,7 +376,8 @@ def required_keyword_arguments(signature: Signature) -> dict[str, Any]:
     harness artifact indistinguishable from a defect.
     """
     return {
-        p.name: _first_ordinary(values_for_annotation(p.annotation))
+        p.name: _first_ordinary(
+            values_for_annotation(p.annotation, signature.typevars))
         for p in signature.required_keywords
     }
 
@@ -373,7 +391,8 @@ def ordinary_arguments(signature: Signature) -> list[Any]:
     way to get something to call `total` on.
     """
     return [
-        _first_ordinary(values_for_annotation(p.annotation))
+        _first_ordinary(
+            values_for_annotation(p.annotation, signature.typevars))
         for p in signature.callable_parameters
     ]
 
@@ -448,7 +467,8 @@ def generate_arguments(
     if not params:
         return [[]]
 
-    per_param = [values_for_annotation(p.annotation) for p in params]
+    per_param = [values_for_annotation(p.annotation, signature.typevars)
+                 for p in params]
     if len(params) == 1:
         return [[v] for v in per_param[0][:limit]]
 

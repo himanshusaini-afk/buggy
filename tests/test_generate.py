@@ -243,3 +243,53 @@ class TestUnsynthesisableParameters(unittest.TestCase):
         signature = _signature("Hit", "int", "list[Event]")
         self.assertEqual(unsynthesisable_parameters(signature),
                          [("p0", "Hit"), ("p2", "list[Event]")])
+
+
+class TestTypeVarsAreWildcards(unittest.TestCase):
+    """A type variable gets the corpus used when there is no annotation."""
+
+    TV = frozenset({"_T", "K"})
+
+    @staticmethod
+    def _reprs(values):
+        """Compared by repr because the corpora contain NaN, and
+        `float('nan') != float('nan')` would make any two of them differ."""
+        return [repr(v) for v in values]
+
+    def test_a_typevar_draws_the_mixed_corpus(self):
+        self.assertEqual(self._reprs(values_for_annotation("_T", self.TV)),
+                         self._reprs(values_for_annotation(None)))
+
+    def test_an_unknown_class_still_draws_the_narrow_probe(self):
+        """The contrast that makes the above meaningful."""
+        self.assertNotEqual(self._reprs(values_for_annotation("Hit", self.TV)),
+                            self._reprs(values_for_annotation(None)))
+
+    def test_a_list_of_a_typevar_draws_lists(self):
+        """`list[_T]` knows the container even though the element is open."""
+        values = values_for_annotation("list[_T]", self.TV)
+        self.assertTrue(all(isinstance(v, list) for v in values))
+        self.assertIn([], values)
+
+    def test_a_typevar_is_not_reported_as_unsynthesisable(self):
+        signature = Signature(
+            parameters=(Parameter(name="x", annotation="_T"),),
+            typevars=self.TV,
+        )
+        self.assertEqual(unsynthesisable_parameters(signature), [])
+
+    def test_a_list_of_a_typevar_is_not_reported_either(self):
+        signature = Signature(
+            parameters=(Parameter(name="xs", annotation="list[K]"),),
+            typevars=self.TV,
+        )
+        self.assertEqual(unsynthesisable_parameters(signature), [])
+
+    def test_a_project_class_is_still_reported_alongside(self):
+        signature = Signature(
+            parameters=(Parameter(name="x", annotation="_T"),
+                        Parameter(name="hit", annotation="Hit")),
+            typevars=self.TV,
+        )
+        self.assertEqual(unsynthesisable_parameters(signature),
+                         [("hit", "Hit")])

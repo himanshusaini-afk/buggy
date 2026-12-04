@@ -494,10 +494,16 @@ Three rankings keep the signal usable, because the easiest failures to trigger
 are usually the least interesting:
 
 **Propagation is not a defect.** `monthly(nan) -> nan` is IEEE 754 working, not a
-bug. A non-finite result is only reported when the arguments were all finite, so
+bug. A non-finite result is only reported when the inputs were all finite, so
 `ratio(0, 0) -> nan` is a finding and `monthly(nan)` is not. Without this, every
 unguarded arithmetic function in a codebase gets flagged the moment the fuzzer
 tries NaN.
+
+For an instance method, **the arguments the receiver was built from count as
+inputs too**. A NaN reaching a method through the object is just as propagated
+as one passed directly, and until this was fixed `MockResponse(nan).info()` in
+`requests` was certified as a defect for handing back the NaN it had been
+given.
 
 **Type confusion is ranked last.** `divide(None, None)` raises `TypeError`, which
 is trivial to trigger and is the caller's mistake. Such a finding is remembered

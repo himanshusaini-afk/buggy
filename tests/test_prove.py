@@ -542,3 +542,66 @@ class TestDomainObjectParameters(unittest.TestCase):
         self.assertEqual(report.status, "proven")
         if report.note:
             self.assertNotIn("could not be constructed", report.note)
+
+
+class TestPropagationThroughTheReceiver(unittest.TestCase):
+    """A NaN arriving through the object is propagated, not created.
+
+    The rule that a non-finite result from non-finite input is IEEE 754
+    working, rather than a defect, only looked at the method's own arguments.
+    So an object constructed with a NaN and a method that hands it straight
+    back was reported as a defect for returning what it was given - found in
+    `requests`, where `MockResponse(nan).info()` was certified.
+    """
+
+    def setUp(self):
+        self.root = Path(tempfile.mkdtemp(prefix="buggy-propagate-")).resolve()
+        self.addCleanup(shutil.rmtree, self.root, ignore_errors=True)
+        self.target = self.root / "mod.py"
+        self.target.write_text(
+            "from typing import Any\n"
+            "\n"
+            "\n"
+            "class Holder:\n"
+            "    def __init__(self, value: Any) -> None:\n"
+            "        self.value = value\n"
+            "\n"
+            "    def get(self) -> Any:\n"
+            '        """Hand back whatever it was built with."""\n'
+            "        return self.value\n"
+            "\n"
+            "    def doubled(self) -> float:\n"
+            '        """Arithmetic on it, still pure propagation."""\n'
+            "        return self.value * 2\n",
+            encoding="utf-8",
+        )
+
+    def test_returning_the_nan_it_was_built_with_is_not_a_defect(self):
+        report = investigate(self.target, "Holder.get", config=FAST)
+        self.assertNotEqual(
+            report.status, "proven",
+            f"propagation through the receiver is not a defect: "
+            f"{report.certificate.rule if report.certificate else None}",
+        )
+
+    def test_arithmetic_on_a_propagated_nan_is_not_a_defect_either(self):
+        report = investigate(self.target, "Holder.doubled", config=FAST)
+        if report.status == "proven":
+            self.assertNotIn(
+                "isnan", report.certificate.rule,
+                "a NaN from a NaN is propagation, whatever the arithmetic",
+            )
+
+    def test_a_function_that_creates_a_nan_is_still_reported(self):
+        """The guard against the fix above being too broad."""
+        creator = self.root / "creator.py"
+        creator.write_text(
+            "def ratio(a: float, b: float) -> float:\n"
+            '    """0/0 makes a NaN out of finite inputs."""\n'
+            "    if b == 0 and a == 0:\n"
+            "        return float('nan')\n"
+            "    return a / b\n",
+            encoding="utf-8",
+        )
+        report = investigate(creator, "ratio", config=FAST)
+        self.assertEqual(report.status, "proven")

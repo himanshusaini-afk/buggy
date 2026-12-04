@@ -199,7 +199,8 @@ def _contains_non_finite(value: Any, depth: int = 0) -> bool:
     return False
 
 
-def check_non_finite(result: ExecResult, args: list[Any]) -> Violation | None:
+def check_non_finite(result: ExecResult, args: list[Any],
+                     receiver_args: tuple[Any, ...] = ()) -> Violation | None:
     """A NaN or infinite result, from finite inputs.
 
     Checked without being asked, because a NaN result is almost never intended
@@ -210,13 +211,20 @@ def check_non_finite(result: ExecResult, args: list[Any]) -> Violation | None:
     would flag every unguarded arithmetic function in a codebase the moment the
     fuzzer tries NaN, which is the dominant source of noise in this kind of
     tool.
+
+    @param receiver_args: the arguments the receiver was constructed from, for
+        an instance method. They count as inputs for the rule above, because a
+        NaN reaching the method through the object is just as propagated as one
+        passed directly. Without them `MockResponse(nan).info()` was reported
+        as a defect for returning the NaN it had been handed, which is the
+        exact noise this rule exists to prevent.
     """
     if not result.value_is_usable:
         return None
     value = result.value
     if isinstance(value, bool) or not isinstance(value, float):
         return None
-    if _contains_non_finite(args):
+    if _contains_non_finite(args) or _contains_non_finite(list(receiver_args)):
         return None
     if math.isnan(value):
         return Violation(OracleKind.NON_FINITE, args, value,
@@ -234,12 +242,16 @@ def check_postconditions(
     result: ExecResult,
     args: list[Any],
     parameter_names: tuple[str, ...],
+    receiver_args: tuple[Any, ...] = (),
 ) -> tuple[Violation | None, list[tuple[Condition, ConditionResult]]]:
     """Evaluate every postcondition against the return value.
 
     Returns the first violation plus every condition's outcome, so the caller
     can report the ones that could not be evaluated. Those are warnings, never
     silent passes.
+
+    @param receiver_args: construction arguments of the receiver, counted as
+        inputs when deciding whether a non-finite result was merely propagated.
     """
     if not conditions:
         return None, []
@@ -265,8 +277,11 @@ def check_postconditions(
         # propagated it, so rank it below a trigger the function made itself:
         # otherwise `apply_discount(inf, 100)` returning NaN masks the negative
         # price at (1, 101), which is the finding the user can act on.
-        propagated = (_contains_non_finite(args)
-                      and _contains_non_finite(result.value))
+        propagated = (
+            (_contains_non_finite(args)
+             or _contains_non_finite(list(receiver_args)))
+            and _contains_non_finite(result.value)
+        )
         return (
             Violation(
                 kind=OracleKind.POSTCONDITION,

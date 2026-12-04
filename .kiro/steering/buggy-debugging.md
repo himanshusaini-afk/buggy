@@ -122,9 +122,9 @@ Common patterns:
 | averages over a collection | pre `len(values) > 0` |
 
 Two things Buggy deliberately does not report, so do not add specifications
-that fight them: a non-finite result from non-finite arguments is IEEE 754
-working as designed, and `TypeError` from passing `None` is the caller's
-mistake and is ranked last.
+that fight them: a non-finite result from non-finite inputs is IEEE 754 working
+as designed - including inputs that arrived through a method's receiver - and
+`TypeError` from passing `None` is the caller's mistake and is ranked last.
 
 ## Explaining Results to Users
 

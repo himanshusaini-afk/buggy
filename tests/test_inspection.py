@@ -12,6 +12,7 @@ from buggy.inspection import (
     find_functions,
     function_source,
     non_code_lines,
+    typevar_names,
 )
 from buggy.models import ParamKind
 
@@ -176,3 +177,61 @@ class TestSourceSlicing(InspectionTestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestTypeVarNames(unittest.TestCase):
+    """A type variable is a wildcard, so it has to be told apart from a class.
+
+    Read as a class name, `_T` looked like a project type that could not be
+    constructed: 157 parameters across 38 real packages were described that
+    way, and each drew the narrow probe corpus meant for an unbuildable type
+    instead of the mixed one meant for "could be anything".
+    """
+
+    def test_the_assignment_form_is_found(self):
+        source = (
+            "from typing import TypeVar\n"
+            "_T = TypeVar('_T')\n"
+            "KT = TypeVar('KT')\n"
+        )
+        self.assertEqual(typevar_names(source), frozenset({"_T", "KT"}))
+
+    def test_a_qualified_call_is_found(self):
+        source = (
+            "import typing\n"
+            "import typing as t\n"
+            "A = typing.TypeVar('A')\n"
+            "B = t.TypeVar('B')\n"
+        )
+        self.assertEqual(typevar_names(source), frozenset({"A", "B"}))
+
+    def test_tuples_and_paramspecs_count(self):
+        source = (
+            "from typing import ParamSpec, TypeVarTuple\n"
+            "P = ParamSpec('P')\n"
+            "Ts = TypeVarTuple('Ts')\n"
+        )
+        self.assertEqual(typevar_names(source), frozenset({"P", "Ts"}))
+
+    def test_an_ordinary_assignment_is_not_a_typevar(self):
+        source = "Hit = SomeClass\nLIMIT = 5\nAlias = dict[str, int]\n"
+        self.assertEqual(typevar_names(source), frozenset())
+
+    def test_a_definitions_own_type_parameters_reach_its_signature(self):
+        """PEP 695 declares them on the definition rather than at module level."""
+        source = "def first[T](xs: list[T], fallback: T) -> T:\n    return fallback\n"
+        info = find_functions(source)[0]
+        self.assertIn("T", info.signature.typevars)
+
+    def test_module_level_typevars_reach_a_method_signature(self):
+        source = (
+            "from typing import TypeVar\n"
+            "V = TypeVar('V')\n"
+            "\n"
+            "class Box:\n"
+            "    def put(self, value: V) -> None:\n"
+            "        self.value = value\n"
+        )
+        info = next(i for i in find_functions(source)
+                    if i.qualified_name == "Box.put")
+        self.assertIn("V", info.signature.typevars)

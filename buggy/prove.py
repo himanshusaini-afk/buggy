@@ -284,17 +284,26 @@ def _candidate_calls(
 
 
 def _same_failure(violation: Violation, result: ExecResult, spec: _Spec,
-                  names: tuple[str, ...]) -> bool:
-    """Whether `result` exhibits the same failure class as `violation`."""
+                  names: tuple[str, ...],
+                  receiver_args: tuple[Any, ...] = ()) -> bool:
+    """Whether `result` exhibits the same failure class as `violation`.
+
+    `receiver_args` is threaded through for the same reason the search needs
+    it: the propagation rule treats a NaN arriving through the receiver as an
+    input, and the two paths have to agree or a finding could be certified
+    under a rule the search did not apply.
+    """
     if violation.kind is OracleKind.CRASH:
         return result.outcome is Outcome.RAISED and not oracles.is_environment_error(result)
     if violation.kind is OracleKind.TIMEOUT:
         return result.outcome is Outcome.TIMEOUT
     if violation.kind is OracleKind.NON_FINITE:
-        return oracles.check_non_finite(result, violation.args) is not None
+        return oracles.check_non_finite(
+            result, violation.args, receiver_args=receiver_args) is not None
     if violation.kind is OracleKind.POSTCONDITION:
         found, _ = oracles.check_postconditions(
-            spec.postconditions, result, violation.args, names
+            spec.postconditions, result, violation.args, names,
+            receiver_args=receiver_args,
         )
         return found is not None
     if violation.kind is OracleKind.NONDETERMINISM:
@@ -352,7 +361,8 @@ def _certify(
         target, violation.args, timeout=config.timeout, receiver=receiver,
         kwargs=keywords,
     )
-    if not _same_failure(violation, rerun, spec, names):
+    receiver_args = tuple(receiver.args) if receiver else ()
+    if not _same_failure(violation, rerun, spec, names, receiver_args):
         return None, "not certified - the failure did not recur on re-execution"
     sound_at = _now()
 
@@ -361,7 +371,8 @@ def _certify(
         target, violation.args, REPRODUCTION_ATTEMPTS,
         timeout=config.timeout, receiver=receiver, kwargs=keywords,
     )
-    reproduced = sum(1 for r in repeats if _same_failure(violation, r, spec, names))
+    reproduced = sum(1 for r in repeats
+                     if _same_failure(violation, r, spec, names, receiver_args))
     if reproduced < REPRODUCTIONS_REQUIRED:
         return None, (
             f"not certified - reproduced only {reproduced} of "
@@ -596,14 +607,18 @@ def _search(
             # said `result >= 0`, both are true, and reporting the broken rule
             # in their words is more useful than reporting the NaN.
             violation, outcomes = oracles.check_postconditions(
-                spec.postconditions, result, args, names
+                spec.postconditions, result, args, names,
+                receiver_args=tuple(receiver.args) if receiver else (),
             )
             for condition, outcome in outcomes:
                 if outcome.verdict is Verdict.UNEVALUABLE and outcome.reason:
                     unevaluable_posts.setdefault(condition.source, outcome.reason)
 
         if violation is None:
-            violation = oracles.check_non_finite(result, args)
+            violation = oracles.check_non_finite(
+                result, args,
+                receiver_args=tuple(receiver.args) if receiver else (),
+            )
 
         if violation is None and config.determinism_checks > 0 \
                 and index % config.determinism_sample == 0:

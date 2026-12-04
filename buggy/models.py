@@ -47,6 +47,13 @@ class Signature:
 
     parameters: tuple[Parameter, ...] = ()
     return_annotation: str | None = None
+    typevars: frozenset[str] = frozenset()
+    """Names bound to a type variable in the defining module.
+
+    Carried here rather than passed alongside, so every consumer of a signature
+    reads the same answer. A type variable is a wildcard, not a type: without
+    this, `_T` was mistaken for a project class that could not be built.
+    """
 
     @property
     def callable_parameters(self) -> tuple[Parameter, ...]:
