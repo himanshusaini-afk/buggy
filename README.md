@@ -28,7 +28,9 @@ See [History](#history) for what happened and why.
 
 **Status: early.** This guide describes the Python source checkout: investigate a
 function, scan a file or directory, and record a failing call to recheck it or
-export it as a pytest test. See [What exists today](#what-exists-today) for limits.
+export it as a pytest test. The [product page](https://himanshusaini-afk.github.io/buggy/#status)
+shows the evidence from a freight billing example. See [What exists today](#what-exists-today)
+for supported Python features and execution limits.
 
 Try the [fulfillment walkthrough](examples/fulfillment/) from the repository root:
 

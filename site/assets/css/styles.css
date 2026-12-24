@@ -520,7 +520,6 @@ code {
 }
 .list--bad  li::before { content: '✕'; color: var(--rose); }
 .list--good li::before { content: '✓'; color: var(--mint); }
-.list--warn li::before { content: '◷'; color: var(--amber); }
 
 /* ---------- pipeline ---------- */
 .pipe { position: relative; }
@@ -633,11 +632,6 @@ code {
   color: var(--ink-mid);
 }
 .note strong { color: var(--ink); }
-.note--warn {
-  background: color-mix(in srgb, var(--amber) 7%, var(--bg-raise));
-  border-color: color-mix(in srgb, var(--amber) 28%, transparent);
-  margin-top: 26px;
-}
 
 /* ---------- overfitting ---------- */
 .overfit {
@@ -877,6 +871,8 @@ code {
   color: #04130d;
   font-weight: 800; font-size: 1.05rem;
 }
+/* Long commands should scroll inside their code block, not widen the page. */
+.install__step, .install__step > div { min-width: 0; }
 .install__step h3 { font-size: 1.06rem; margin-bottom: 13px; }
 .install__hint { margin-top: 12px; font-size: .86rem; color: var(--ink-dim); }
 
@@ -898,23 +894,6 @@ code {
   background: var(--cyan);
 }
 .reqs strong { color: var(--ink); }
-
-/* ---------- status ---------- */
-.status {
-  display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(300px, 1fr));
-  gap: 20px;
-}
-.status__col {
-  background: var(--bg-raise);
-  border: 1px solid var(--line);
-  border-radius: var(--radius-lg);
-  padding: clamp(22px, 3vw, 32px);
-}
-.status__h { font-size: 1.04rem; margin-bottom: 16px; display: flex; align-items: center; gap: 9px; }
-.status__h::before { content: ''; width: 9px; height: 9px; border-radius: 50%; flex: none; }
-.status__h--on::before  { background: var(--mint); box-shadow: 0 0 10px var(--mint); }
-.status__h--off::before { background: var(--amber); box-shadow: 0 0 10px var(--amber); }
 
 /* ---------- cta ---------- */
 .cta {
@@ -1034,7 +1013,6 @@ html:not(.js) .caret { display: none; }
   .nav__mobile       { background: rgb(10 12 16 / .96); }
   .cert              { background: rgb(17 21 29 / .96); }
   .note              { background: rgb(76 201 240 / .06); border-color: rgb(76 201 240 / .24); }
-  .note--warn        { background: rgb(245 194 91 / .07); border-color: rgb(245 194 91 / .28); }
   .pipe__tab.is-active { background: #141c22; border-color: rgb(83 224 166 / .45); }
   .pillar::after     { background: linear-gradient(90deg, #53e0a6, #4cc9f0); }
   .vec i.g, .sw--gen { background: rgb(83 224 166 / .55); }

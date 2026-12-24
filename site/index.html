@@ -57,7 +57,7 @@
       <a href="#repair">Repair</a>
       <a href="#use">Use it</a>
       <a href="#install">Install</a>
-      <a href="#status">Status</a>
+      <a href="#status">Example</a>
     </nav>
 
     <a class="btn btn--ghost btn--sm nav__cta" href="https://github.com/himanshusaini-afk/buggy">
@@ -76,7 +76,7 @@
     <a href="#repair">Repair</a>
     <a href="#use">Use it</a>
     <a href="#install">Install</a>
-    <a href="#status">Status</a>
+    <a href="#status">Example</a>
     <a href="https://github.com/himanshusaini-afk/buggy">GitHub ↗</a>
   </div>
 </header>
@@ -347,12 +347,9 @@
     </div>
 
     <div class="note reveal">
-      <strong>Two failures it deliberately will not report.</strong>
-      A non-finite result from non-finite arguments is IEEE 754 working as designed, so
-      <code>monthly(nan)</code> returning <code>nan</code> is not a finding while
-      <code>ratio(0, 0)</code> is. And <code>TypeError</code> from passing <code>None</code> is
-      the caller's mistake, so it is ranked last and the search keeps going — which is why you
-      get <code>divide(x, 0)</code> rather than <code>divide(None, None)</code>.
+      <strong>Start with the failure worth fixing.</strong>
+      If a function rejects <code>None</code> but also divides by zero on valid numeric inputs,
+      Buggy prioritizes the numeric failure and gives you the call that triggered it.
     </div>
   </div>
 </section>
@@ -399,15 +396,6 @@
       not parse, or breaks working inputs. There is no probability and no threshold — the
       report says what happened when the patch ran, for example <em>"fixes the trigger, 37
       working inputs unchanged, 2 of 2 similar inputs also fixed"</em>.
-    </div>
-
-    <div class="note note--warn reveal">
-      <strong>Why this replaced a classifier.</strong>
-      The earlier implementation scored patches across a 66-dimensional feature vector and
-      rejected anything above 0.5. On its own recorded runs it rejected all 21 candidates it
-      ever produced, scoring the correct <code>if people == 0: return 0.0</code> guard at 93%
-      likely-overfit, with every score landing between 0.86 and 0.99. Executing the patch
-      answers the same question without the calibration problem.
     </div>
   </div>
 </section>
@@ -499,14 +487,6 @@
           target package is importable. Use <code>-o</code> to write the tests to a file.
         </p>
       </article>
-    </div>
-
-    <div class="note reveal">
-      <strong>What was left out, and why.</strong>
-      An earlier design promoted findings into prose "lessons" and shared them across projects
-      via a sanitised index in your home directory. That is gone: it wrote outside the project
-      for a weak signal, and a trigger from another codebase cannot be re-run against yours,
-      so none of its claims could be checked.
     </div>
   </div>
 </section>
@@ -670,8 +650,8 @@ buggy scan examples/fulfillment --budget 32</code></pre>
       <ul>
         <li><strong>Python 3.10 or newer.</strong> That is the only requirement.</li>
         <li><strong>No dependencies.</strong> Standard library only, and none are planned for the core.</li>
-        <li><strong>No Node, and no build step.</strong> Earlier versions of this project were written in TypeScript; that implementation was removed and is preserved at the <code>ts-final</code> tag.</li>
-        <li><strong>Your code is really executed.</strong> See the warning below before pointing it at anything that touches the outside world.</li>
+        <li><strong>Install with pip.</strong> No Node toolchain or separate build command.</li>
+        <li><strong>Run on trusted code.</strong> Buggy executes your imports, constructors, and functions with access to your filesystem and network.</li>
       </ul>
     </div>
   </div>
@@ -681,59 +661,26 @@ buggy scan examples/fulfillment --budget 32</code></pre>
 <section class="section" id="status">
   <div class="wrap">
     <div class="sec-head">
-      <h2 class="reveal">What runs today</h2>
+      <h2 class="reveal">A bug report your team can reproduce</h2>
       <p class="reveal" data-reveal-delay="1">
-        This is early software. Rather than let the diagrams imply otherwise, here is what
-        works and what is deliberately absent.
+        A freight credit can cover a shipping charge. It shouldn’t turn that charge into a payout.
+        Here’s how Buggy helped check the fix in the Python fulfillment example.
       </p>
     </div>
 
-    <div class="status">
-      <div class="status__col reveal">
-        <h3 class="status__h status__h--on">Working and tested</h3>
-        <ul class="list list--good">
-          <li>Function and class inspection via <code>ast</code>, with a stated reason for anything skipped</li>
-          <li>Source encodings and overloads: inventory, proof, repair, and replay use the same source and concrete definition; ambiguous names are skipped</li>
-          <li>File or directory scans with per-function budgets, path-ordered results, and separate inspection errors</li>
-          <li>Regular packages with <code>__init__.py</code> load under their dotted names; relative imports and re-exports see the same module, including during repair</li>
-          <li>Integer candidates include 99, 100, and 101. Each required keyword-only parameter gets one value, reused rather than varied; optional keywords keep their defaults</li>
-          <li>A reusable worker process at about 0.015 ms per call, with timeout, kill-and-respawn and <code>RLIMIT_CPU</code></li>
-          <li>Five oracles: timeout, crash, postcondition, non-finite, determinism</li>
-          <li>Propagation and type-confusion ranking, so the interesting failure is reported</li>
-          <li>Three-pillar certification: admissibility, soundness, reproducibility</li>
-          <li>Instance methods, with the receiver inferred from <code>__init__</code> or pinned by hand</li>
-          <li>A Python specification language with a restricted evaluator</li>
-          <li>Repair with execution-verified verdicts</li>
-          <li>Opt-in recording of positional arguments, supplied keywords, and receiver; exact-call replay and pytest export</li>
-          <li>CLI, MCP server, and an importable API</li>
-        </ul>
-      </div>
-
-      <div class="status__col reveal" data-reveal-delay="1">
-        <h3 class="status__h status__h--off">Not here, on purpose</h3>
-        <ul class="list list--warn">
-          <li><strong>Any language but Python.</strong> A <code>.ts</code> file is refused, not guessed at</li>
-          <li><strong>A sandbox.</strong> The boundary is an OS child process with CPU and file-size caps — there is no filesystem, network or syscall restriction</li>
-          <li><strong>A hard memory cap on macOS.</strong> <code>RLIMIT_AS</code> cannot be lowered there, so limits are reported rather than assumed</li>
-          <li><strong>Arguments of your own classes.</strong> A parameter annotated <code>list[Hit]</code> gets a stand-in of the wrong type, because arguments cross a JSON pipe to the worker and an instance does not survive it. The result names this rather than presenting the <code>AttributeError</code> as a defect</li>
-          <li><strong>A fix for a timeout.</strong> Patch strategies come from the value the certificate blames, and a timeout blames none, so the report says where to look instead of guessing</li>
-          <li><strong>Async functions.</strong> Refused with a reason; the worker has no event loop</li>
-          <li><strong>Special methods.</strong> <code>__init__</code>, <code>__add__</code> and the rest are refused — their calling conventions vary too much to guess</li>
-          <li><strong>Defects needing several calls on one object.</strong> The receiver is rebuilt per call, which is what makes reproducibility sound</li>
-          <li><strong>Cross-project memory</strong> and <strong>generated hooks or steering</strong>, both dropped for want of checkable evidence</li>
-          <li><strong>MCP resources and prompts.</strong> The endpoints answer with empty lists so clients that probe them do not error</li>
-        </ul>
-      </div>
-    </div>
-
-    <div class="note note--warn reveal">
-      <strong>Side effects happen.</strong>
-      Your functions are really executed, and for an instance method so is the constructor,
-      with generated arguments. Running Buggy over its own source once left a stray SQLite file
-      behind, because a generated argument reached a constructor that opens a database. Nothing
-      is faked or mocked — that is what makes a finding reproducible, and also what makes this
-      a real consideration. Inventory with <code>buggy functions</code> first, run it on a clean
-      working tree, and do not point it at code you would not run.
+    <div class="tiers">
+      <article class="tier reveal">
+        <h3>Replay the exact call</h3>
+        <p><code>FreightCredit(101).apply(1)</code> turned a one-cent charge into a quote of −1 cent. All three repeat calls gave the same result.</p>
+      </article>
+      <article class="tier reveal" data-reveal-delay="1">
+        <h3>See what the fix preserves</h3>
+        <p>Keeping the charge at or above zero fixed all four similar failures Buggy tried. All seven previously working inputs kept their results.</p>
+      </article>
+      <article class="tier reveal" data-reveal-delay="2">
+        <h3>Take the check into CI</h3>
+        <p>Buggy exported the failing call as a pytest test. It failed on the negative charge and passed after the fix.</p>
+      </article>
     </div>
   </div>
 </section>
