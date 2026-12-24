@@ -10,8 +10,8 @@ The three pillars:
 - Admissibility: the input satisfies every precondition. Otherwise a "bug" may
   be a call the caller promised never to make. A precondition that cannot be
   evaluated blocks certification, because unknown is not the same as satisfied.
-- Soundness: the failure is observed again on a fresh execution, which rules
-  out an artefact of earlier state in the worker.
+- Soundness: the same call must fail again. The receiver is rebuilt, but the
+  worker may retain module-level state between calls.
 - Reproducibility: at least 2 of 3 further runs reproduce the same failure
   class. The majority rule tolerates a flaky environment without accepting a
   one-off.
@@ -35,12 +35,15 @@ from .generate import (
     unsynthesisable_parameters,
 )
 from .inspection import (
+    AmbiguousFunctionError,
     SourceSyntaxError,
     deliberate_raises,
     describe_unsupported,
     find_classes,
     find_function,
     find_functions,
+    function_support,
+    read_source,
 )
 from .specs import (
     Condition,
@@ -260,7 +263,8 @@ def _candidate_calls(
     """
     method_args = generate_arguments(signature, limit=limit, seed=seed)
 
-    if base is None or not base.needed:
+    # An explicit expression pins the receiver for the whole investigation.
+    if base is None or base.kind is not ReceiverKind.CONSTRUCT:
         return [(base, args) for args in method_args]
 
     pairs: list[tuple[Receiver | None, list[Any]]] = [
@@ -284,32 +288,13 @@ def _candidate_calls(
 
 
 def _same_failure(violation: Violation, result: ExecResult, spec: _Spec,
-                  names: tuple[str, ...],
-                  receiver_args: tuple[Any, ...] = ()) -> bool:
-    """Whether `result` exhibits the same failure class as `violation`.
-
-    `receiver_args` is threaded through for the same reason the search needs
-    it: the propagation rule treats a NaN arriving through the receiver as an
-    input, and the two paths have to agree or a finding could be certified
-    under a rule the search did not apply.
-    """
-    if violation.kind is OracleKind.CRASH:
-        return result.outcome is Outcome.RAISED and not oracles.is_environment_error(result)
-    if violation.kind is OracleKind.TIMEOUT:
-        return result.outcome is Outcome.TIMEOUT
-    if violation.kind is OracleKind.NON_FINITE:
-        return oracles.check_non_finite(
-            result, violation.args, receiver_args=receiver_args) is not None
-    if violation.kind is OracleKind.POSTCONDITION:
-        found, _ = oracles.check_postconditions(
-            spec.postconditions, result, violation.args, names,
-            receiver_args=receiver_args,
-        )
-        return found is not None
-    if violation.kind is OracleKind.NONDETERMINISM:
-        # Verified by its own path; see _certify.
-        return True
-    return False
+                  names: tuple[str, ...], receiver_args: tuple[Any, ...] = (), *,
+                  kwargs: dict[str, Any] | None = None) -> bool:
+    """Compare to the recorded rule using the same inputs as the search."""
+    return oracles._matches_failure(
+        violation.kind, violation.rule, result, violation.args, names,
+        spec.postconditions, receiver_args, kwargs=kwargs,
+    )
 
 
 def _certify(
@@ -326,9 +311,10 @@ def _certify(
 ) -> tuple[Certificate | None, str | None]:
     """Run the three pillars. Returns the certificate, or None and a reason."""
     # Pillar 1: admissibility.
+    receiver_args = receiver.args if receiver is not None else ()
     admissible, why = preconditions_hold(
         spec.preconditions, violation.args, names, init_names,
-        tuple(receiver.args) if receiver is not None else (),
+        receiver_args, kwargs=keywords,
     )
     if not admissible:
         return None, f"not certified - {why}"
@@ -338,7 +324,7 @@ def _certify(
     # a single expected outcome: the finding *is* that outcomes disagree.
     if violation.kind is OracleKind.NONDETERMINISM:
         results = executor.call_many(
-            target, violation.args, 5, timeout=config.timeout,
+            target, violation.args, oracles.NONDETERMINISM_ATTEMPTS, timeout=config.timeout,
             receiver=receiver, kwargs=keywords,
         )
         if not oracles.outcomes_differ(results):
@@ -352,6 +338,7 @@ def _certify(
                 sound_at=stamp, reproducible_at=stamp,
                 reproductions=len(results), attempts=len(results),
                 detail=violation.detail, receiver=receiver,
+                kwargs=dict(keywords or {}), parameter_names=names,
             ),
             None,
         )
@@ -361,8 +348,7 @@ def _certify(
         target, violation.args, timeout=config.timeout, receiver=receiver,
         kwargs=keywords,
     )
-    receiver_args = tuple(receiver.args) if receiver else ()
-    if not _same_failure(violation, rerun, spec, names, receiver_args):
+    if not _same_failure(violation, rerun, spec, names, receiver_args, kwargs=keywords):
         return None, "not certified - the failure did not recur on re-execution"
     sound_at = _now()
 
@@ -371,8 +357,10 @@ def _certify(
         target, violation.args, REPRODUCTION_ATTEMPTS,
         timeout=config.timeout, receiver=receiver, kwargs=keywords,
     )
-    reproduced = sum(1 for r in repeats
-                     if _same_failure(violation, r, spec, names, receiver_args))
+    reproduced = sum(
+        _same_failure(violation, r, spec, names, receiver_args, kwargs=keywords)
+        for r in repeats
+    )
     if reproduced < REPRODUCTIONS_REQUIRED:
         return None, (
             f"not certified - reproduced only {reproduced} of "
@@ -386,7 +374,7 @@ def _certify(
             admissible_at=admissible_at, sound_at=sound_at,
             reproducible_at=_now(), reproductions=reproduced,
             attempts=REPRODUCTION_ATTEMPTS, detail=violation.detail,
-            receiver=receiver,
+            receiver=receiver, kwargs=dict(keywords or {}), parameter_names=names,
         ),
         None,
     )
@@ -422,14 +410,12 @@ def investigate(
         return report
 
     try:
-        source = file_path.read_text(encoding="utf-8")
+        source = read_source(file_path)
+        info = find_function(source, function, str(file_path))
     except OSError as exc:
         return finish(Report(function=function, file=str(file_path),
                              status="skipped", note=f"could not read file: {exc}"))
-
-    try:
-        info = find_function(source, function, str(file_path))
-    except SourceSyntaxError as exc:
+    except (SourceSyntaxError, AmbiguousFunctionError) as exc:
         return finish(Report(function=function, file=str(file_path),
                              status="skipped", note=str(exc)))
 
@@ -450,6 +436,19 @@ def investigate(
         return finish(Report(function=function, file=str(file_path),
                              status="skipped", note=unsupported))
 
+    return finish(_investigate_supported(
+        file_path, function, source, info, classes, config,
+        preconditions, postconditions, executor,
+    ))
+
+
+def _investigate_supported(
+    file_path: Path, function: str, source: str, info: FunctionInfo,
+    classes: dict[str, ClassInfo], config: Config,
+    preconditions: list[str] | None, postconditions: list[str] | None,
+    executor: Executor | None,
+) -> Report:
+    """Run the selected definition against the same source that was inspected."""
     spec = _compile_spec(list(preconditions or []),
                          list(postconditions or []))
     names = info.signature.names
@@ -463,38 +462,37 @@ def investigate(
                 address_mb=config.address_mb,
             )
         except ExecutorError as exc:
-            return finish(Report(function=function, file=str(file_path),
-                                 status="skipped", warnings=spec.warnings,
-                                 note=str(exc)))
+            return Report(function=function, file=str(file_path),
+                          status="skipped", warnings=spec.warnings, note=str(exc))
 
     assert executor is not None
     try:
         if executor.load_error is not None:
             err = executor.load_error
-            return finish(Report(
+            return Report(
                 function=function, file=str(file_path), status="skipped",
                 warnings=spec.warnings,
                 note=(f"the module failed to load, so nothing can be proven: "
                       f"{err.exception_type}: {err.message}"),
-            ))
+            )
 
         receiver, why = _choose_receiver(executor, info, classes, config)
         if receiver is None:
             # Nothing can be called, so say that rather than investigating a
             # method that never runs and calling the silence "unconfirmed".
-            return finish(Report(
+            return Report(
                 function=function, file=str(file_path), status="skipped",
                 warnings=spec.warnings, note=why,
-            ))
+            )
 
         owner = classes.get(info.owner or "")
-        return finish(_search(
+        return _search(
             executor, info.qualified_name, str(file_path), info.signature,
             spec, names, config, receiver,
             init=owner.init if owner is not None else None,
             keywords=required_keyword_arguments(info.signature),
             deliberate=deliberate_raises(source, info, str(file_path)),
-        ))
+        )
     finally:
         if owned:
             executor.close()
@@ -561,10 +559,10 @@ def _search(
         if report.executions >= config.max_executions:
             break
 
+        receiver_args = call_receiver.args if call_receiver is not None else ()
         admissible, _ = preconditions_hold(
-            spec.preconditions, args, names,
-            init_names,
-            tuple(call_receiver.args) if call_receiver is not None else (),
+            spec.preconditions, args, names, init_names, receiver_args,
+            kwargs=keywords,
         )
         if not admissible:
             report.filtered += 1
@@ -608,7 +606,7 @@ def _search(
             # in their words is more useful than reporting the NaN.
             violation, outcomes = oracles.check_postconditions(
                 spec.postconditions, result, args, names,
-                receiver_args=tuple(receiver.args) if receiver else (),
+                receiver_args=receiver_args, kwargs=keywords,
             )
             for condition, outcome in outcomes:
                 if outcome.verdict is Verdict.UNEVALUABLE and outcome.reason:
@@ -617,14 +615,14 @@ def _search(
         if violation is None:
             violation = oracles.check_non_finite(
                 result, args,
-                receiver_args=tuple(receiver.args) if receiver else (),
+                receiver_args=receiver_args, kwargs=keywords,
             )
 
         if violation is None and config.determinism_checks > 0 \
                 and index % config.determinism_sample == 0:
             repeats = executor.call_many(
                 target, args, config.determinism_checks,
-                timeout=config.timeout, receiver=receiver, kwargs=keywords,
+                timeout=config.timeout, receiver=call_receiver, kwargs=keywords,
             )
             report.executions += len(repeats)
             violation = oracles.check_determinism([result, *repeats], args)
@@ -697,16 +695,29 @@ def investigate_file(
     *,
     config: Config | None = None,
     specs: dict[str, dict[str, list[str]]] | None = None,
+    preconditions: list[str] | None = None,
+    postconditions: list[str] | None = None,
+    include_unsupported: bool = True,
+    reuse_worker: bool = True,
 ) -> list[Report]:
-    """Investigate every supported function in a file, reusing one worker.
+    """Inspect one source snapshot, then investigate its functions in source order.
 
-    @param specs: optional per-function conditions, keyed by qualified name::
-
-            {"budget_usage": {"postconditions": ["result >= 0"]}}
+    By default this file API includes static skips and reuses one worker.
+    Path scans disable reuse: state changed by one function must not affect
+    another. Per-function specs override the corresponding common conditions.
     """
     config = config or Config()
     file_path = Path(path)
-    source = file_path.read_text(encoding="utf-8")
+    source = read_source(file_path)
+    try:
+        # ast.parse alone accepts e.g. a module-level return. Check that even
+        # a file with no functions can compile, without executing any code.
+        compile(source, str(file_path), "exec", dont_inherit=True)
+    except SyntaxError as exc:
+        raise SourceSyntaxError(
+            f"{file_path}:{exc.lineno or 0}:{exc.offset or 0}: {exc.msg}"
+        ) from exc
+
     functions = find_functions(source, str(file_path))
     classes = find_classes(source, str(file_path))
     specs = specs or {}
@@ -714,23 +725,34 @@ def investigate_file(
     reports: list[Report] = []
     executor: Executor | None = None
     try:
-        for info in functions:
-            entry = specs.get(info.qualified_name) or specs.get(info.name) or {}
-            if describe_unsupported(info, classes) is None and executor is None:
+        for info, reason in function_support(functions, classes, receiver_supplied=bool(config.receiver)):
+            name = info.qualified_name
+            if reason:
+                if include_unsupported:
+                    reports.append(Report(function=name, file=str(file_path),
+                                          status="skipped", note=reason))
+                continue
+
+            entry = specs.get(name) or specs.get(info.name) or {}
+            started = time.perf_counter()
+            if reuse_worker and executor is None:
                 try:
                     executor = Executor(
                         source, filename=str(file_path), python=config.python,
                         timeout=config.timeout, cpu_seconds=config.cpu_seconds,
                         address_mb=config.address_mb,
                     )
-                except ExecutorError:
-                    executor = None
-            reports.append(investigate(
-                file_path, info.qualified_name,
-                preconditions=entry.get("preconditions"),
-                postconditions=entry.get("postconditions"),
-                config=config, executor=executor,
-            ))
+                except ExecutorError as exc:
+                    reports.append(Report(function=name, file=str(file_path),
+                                          status="skipped", note=str(exc)))
+                    continue
+            report = _investigate_supported(
+                file_path, name, source, info, classes, config,
+                entry.get("preconditions", preconditions),
+                entry.get("postconditions", postconditions), executor,
+            )
+            report.duration_ms = (time.perf_counter() - started) * 1000
+            reports.append(report)
     finally:
         if executor is not None:
             executor.close()

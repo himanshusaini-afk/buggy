@@ -17,7 +17,7 @@
 <meta property="og:image" content="https://himanshusaini-afk.github.io/buggy/assets/og.png">
 <meta property="og:image:width" content="1200">
 <meta property="og:image:height" content="630">
-<meta property="og:image:alt" content="Buggy — most tools guess, Buggy proves. Beside it a proof certificate showing input [0, 0], a ZeroDivisionError, and three passed checks: admissible, sound, reproducible.">
+<meta property="og:image:alt" content="Buggy — most tools guess, Buggy proves. Beside it a proof certificate showing unit_charge(0, 0, quantum=1), a ZeroDivisionError, and three passed checks: admissible, sound, reproducible.">
 <meta property="og:site_name" content="Buggy">
 <meta name="twitter:card" content="summary_large_image">
 <meta name="twitter:title" content="Buggy — proof-carrying debugging for Python">
@@ -124,28 +124,28 @@
       <div class="term" id="term">
         <div class="term__bar">
           <span class="term__dots"><i></i><i></i><i></i></span>
-          <span class="term__title">buggy investigate</span>
+          <span class="term__title">buggy investigate · annotated excerpt</span>
         </div>
         <pre class="term__body" aria-hidden="true"><code id="termOut"></code><span class="caret" id="caret"></span></pre>
 
         <!-- Full transcript for assistive tech, since the visible one is animated -->
         <div class="sr-only">
-          <p>Example session transcript:</p>
-          <pre>$ buggy investigate budget_usage -f budget.py
+          <p>Example session from the repository root:</p>
+          <pre>$ buggy investigate unit_charge \
+    -f examples/fulfillment/dispatch/billing/settlement.py
 
-  budget_usage  (budget.py)
   status      proven
 
   Certificate of failure
     input       [0, 0]
+    kwargs      {'quantum': 1}
     broke       must not raise ZeroDivisionError
-    detail      ZeroDivisionError: division by zero
     admissible  the input satisfied every precondition
-    sound       the failure was re-observed in a fresh process
-    reproduced  3 of 3 re-runs failed identically
+    sound       the failure recurred on a fresh execution
+    reproduced  3/3 re-runs failed identically
 
   Call it yourself to see it fail:
-    budget_usage(0, 0)</pre>
+    unit_charge(0, 0, quantum=1)</pre>
         </div>
       </div>
 
@@ -168,7 +168,7 @@
     <div class="stat reveal" data-reveal-delay="1"><b><span class="count" data-to="3">0</span></b><span>proof pillars</span></div>
     <div class="stat reveal" data-reveal-delay="2"><b><span class="count" data-to="7">0</span></b><span>CLI commands</span></div>
     <div class="stat reveal" data-reveal-delay="3"><b><span class="count" data-to="6">0</span></b><span>MCP tools</span></div>
-    <div class="stat reveal" data-reveal-delay="4"><b><span class="count" data-to="269">0</span></b><span>tests in the suite</span></div>
+    <div class="stat reveal" data-reveal-delay="4"><b><span class="count" data-to="319">0</span></b><span>tests in the suite</span></div>
   </div>
 </section>
 
@@ -205,12 +205,12 @@
     </div>
 
     <div class="note reveal">
-      <strong>Three statuses, kept apart on purpose.</strong>
+      <strong>Read the status for each function.</strong>
       <code>proven</code> means a failing input survived all three checks.
       <code>unconfirmed</code> means nothing failed within the budget, which is
       <em>not</em> a proof of safety. <code>no_valid_input</code> means the preconditions
-      rejected every candidate, so the function never ran and nothing was learned.
-      Collapsing the last two into a pass is how a tool starts lying to you.
+      rejected every candidate, so the function never ran. A <code>skipped</code> report
+      explains why the function could not be investigated.
     </div>
   </div>
 </section>
@@ -221,8 +221,8 @@
     <div class="sec-head">
       <h2 class="reveal">Four steps, run in order</h2>
       <p class="reveal" data-reveal-delay="1">
-        Each step maps to a command you can run on its own. Nothing is hidden behind an
-        orchestrator, and nothing is written to your files at any point.
+        Inspection only reads source. Proving and verifying repairs execute it. Buggy does not
+        edit your source; recording and exporting are explicit writes.
       </p>
     </div>
 
@@ -262,9 +262,10 @@
         <div class="pipe__panel" role="tabpanel" id="pp-2" aria-labelledby="ph-2" tabindex="0" hidden>
           <h3>Prove — find a real failing input, then distrust it</h3>
           <p>
-            The generator tries the values that break arithmetic first — <code>0</code>,
-            <code>nan</code>, <code>±inf</code>, huge integers, empty collections, empty
-            strings — before anything random. Candidates run in a reusable worker process at
+            The generator tries edge cases before random inputs: zero, <code>nan</code>,
+            <code>±inf</code>, huge integers, empty collections, and empty strings. Integer
+            candidates include <code>99</code>, <code>100</code>, and <code>101</code> for
+            percentage boundaries. Candidates run in a reusable worker process at
             about 0.015 ms per call, and a violation only becomes a certificate after
             admissibility, soundness and reproducibility all pass.
           </p>
@@ -292,10 +293,9 @@
           <h3>Record — keep the trigger, not a story about it</h3>
           <p>
             Opt in with <code>--record</code> and the failing call is stored in
-            <code>.buggy/findings.db</code>. Later, <code>buggy recheck</code> re-runs every
-            stored trigger and reports what is still failing, now fixed, regressed, or
-            unreachable because the code moved. <code>buggy export-tests</code> turns them
-            into pytest cases.
+            <code>.buggy/findings.db</code> with its positional arguments, supplied
+            keywords, and receiver construction for a method. <code>buggy recheck</code>
+            and the pytest tests from <code>buggy export-tests</code> use that same call.
           </p>
           <ul class="chips">
             <li>Opt-in, never automatic</li><li>Re-runnable triggers</li>
@@ -331,8 +331,9 @@
         <span class="pillar__n">02</span>
         <h3>Soundness</h3>
         <p>
-          The function is executed again in a fresh process and the result is re-evaluated.
-          The violation has to still be there on a clean run.
+          Buggy makes a fresh call with the same arguments and reconstructs the receiver
+          for a method. The same violation must recur. The worker process can be reused,
+          so module globals need not be reset.
         </p>
       </article>
       <article class="pillar reveal" data-reveal-delay="2">
@@ -416,14 +417,14 @@
   <div class="wrap">
     <div class="sec-head">
       <h2 class="reveal">What you get</h2>
-      <p class="reveal" data-reveal-delay="1">Everything runs locally. No API key, no account, no network call.</p>
+      <p class="reveal" data-reveal-delay="1">Buggy needs no account, API key, or network service. Code you scan still has access to your filesystem and network.</p>
     </div>
 
     <div class="cards">
       <article class="card reveal" data-tilt>
         <div class="card__ico">⌘</div>
         <h3>A real CLI</h3>
-        <p>Seven commands: <code>functions</code>, <code>investigate</code>, <code>repair</code>, <code>scan</code>, <code>findings</code>, <code>recheck</code>, <code>export-tests</code>. <code>--json</code> on all of them for scripting.</p>
+        <p>Seven commands: <code>functions</code>, <code>investigate</code>, <code>repair</code>, <code>scan</code>, <code>findings</code>, <code>recheck</code>, <code>export-tests</code>. Use <code>--json</code> for reports. <code>export-tests</code> prints Python unless you specify an output file.</p>
       </article>
 
       <article class="card reveal" data-reveal-delay="1" data-tilt>
@@ -475,26 +476,27 @@
         <h3><span class="tier__tag">record</span> Keep the call, not a story</h3>
         <p>
           <code>--record</code> stores the exact failing call in
-          <code>.buggy/findings.db</code>: the arguments, the rule it broke, the conditions it
-          ran under. Opt-in, because a tool that inspects your code should not start writing
-          files uninvited.
+          <code>.buggy/findings.db</code>: positional arguments, supplied keywords (such as
+          <code>quantum=1</code>), receiver construction for methods, and the rule that failed.
+          Different keyword values or receivers distinguish findings even when the positional
+          arguments match.
         </p>
       </article>
       <article class="tier reveal" data-reveal-delay="1">
         <h3><span class="tier__tag">recheck</span> Still failing, or fixed?</h3>
         <p>
-          <code>buggy recheck</code> re-runs every stored trigger and reports each as still
-          failing, now fixed, <strong>regressed</strong>, or unreachable because the code
-          moved. Regressed means it was observed fixed and is failing again, which is the one
-          worth acting on. The command exits non-zero when anything regressed, so it works
-          unchanged as a CI step.
+          <code>buggy recheck</code> replays the stored call. It reports a regression if
+          the rule fails again after a fix was observed. If the call no longer binds or
+          its rule cannot be checked, it reports <code>unreachable</code>. Both text and
+          <code>recheck --json</code> exit nonzero on a regression.
         </p>
       </article>
       <article class="tier reveal" data-reveal-delay="2">
         <h3><span class="tier__tag">export</span> Turn it into a test</h3>
         <p>
-          <code>buggy export-tests</code> writes recorded defects out as pytest functions, so a
-          proven defect becomes a regression test without being retyped.
+          <code>buggy export-tests</code> emits pytest tests that import the target by name
+          and replay the recorded call, including keywords and receiver. Run them where the
+          target package is importable. Use <code>-o</code> to write the tests to a file.
         </p>
       </article>
     </div>
@@ -527,23 +529,26 @@
       <div class="tabs__panel is-active" role="tabpanel" id="p-cli" aria-labelledby="t-cli" tabindex="0">
         <div class="code">
           <button class="copy" data-copy aria-label="Copy CLI example">Copy</button>
-<pre><code><span class="c"># what is in this file? parses only, runs nothing</span>
-buggy functions src/pricing.py
+<pre><code><span class="c"># from the repository root: inspect one file without running it</span>
+billing=examples/fulfillment/dispatch/billing
+buggy functions "$billing/settlement.py"
 
-<span class="c"># prove one function, with conditions written in Python</span>
-buggy investigate apply_discount -f src/pricing.py \
-  --pre <span class="s">'price &gt;= 0'</span> --post <span class="s">'result &gt;= 0'</span>
+<span class="c"># run supported functions across this trusted package</span>
+buggy scan examples/fulfillment --budget 32
 
-<span class="c"># propose fixes, each verified by execution</span>
-buggy repair apply_discount -f src/pricing.py
-
-<span class="c"># machine-readable, for CI</span>
-buggy investigate apply_discount -f src/pricing.py --json</code></pre>
+<span class="c"># record one trigger and recheck it in the same store</span>
+buggy investigate unit_charge -f "$billing/settlement.py" \
+  --pre <span class="s">'fee_cents &gt;= 0 and units &gt;= 0 and quantum &gt; 0'</span> --record
+buggy recheck --root examples/fulfillment --json</code></pre>
         </div>
         <p class="tabs__note">
-          Conditions are <strong>Python</strong> expressions. Parameter names are in scope and
-          postconditions also see <code>result</code>. A condition that cannot be evaluated is
-          reported as a warning, never skipped silently.
+          Scan budgets and Python conditions apply to each function. Discovery skips hidden
+          entries, virtual environments, <code>__pycache__</code>, <code>build</code>,
+          <code>dist</code>, <code>vendor</code>, and <code>node_modules</code>; it does not
+          follow symlinks. A directory scan keeps results from other files and lists path
+          errors separately; the CLI exits nonzero on those errors. To try the
+          <a href="https://github.com/himanshusaini-afk/buggy/tree/main/examples/fulfillment">fulfillment walkthrough</a>,
+          run <code>python3 -m examples.run_fulfillment</code> from the repository root.
         </p>
       </div>
 
@@ -566,30 +571,28 @@ buggy investigate apply_discount -f src/pricing.py --json</code></pre>
           Tools exposed: <code>buggy_functions</code>, <code>buggy_investigate</code>,
           <code>buggy_repair</code>, <code>buggy_scan</code>, <code>buggy_recall</code>,
           <code>buggy_recheck</code>.
-          Only the first and <code>buggy_recall</code> are auto-approved above: the other four
-          import your module to prove a defect, which runs its top-level code, so you are
-          asked first.
+          For a project scan, call <code>buggy_scan</code> with
+          <code>{"file": "examples/fulfillment", "budget": 32}</code> if the server started
+          at the repository root; otherwise use an absolute path. Directory results identify
+          the file for each function and list inspection errors separately. Only inventory
+          and recall are auto-approved above. The other tools can run target code, including
+          imports across a scanned directory; approve only targets you trust.
         </p>
       </div>
 
       <div class="tabs__panel" role="tabpanel" id="p-api" aria-labelledby="t-api" tabindex="0" hidden>
         <div class="code">
           <button class="copy" data-copy aria-label="Copy Python example">Copy</button>
-<pre><code><span class="k">from</span> buggy.prove <span class="k">import</span> investigate, Config
+<pre><code><span class="k">from</span> buggy.prove <span class="k">import</span> Config
+<span class="k">from</span> buggy.scanning <span class="k">import</span> scan_path
 
-report = <span class="f">investigate</span>(
-    <span class="s">"src/pricing.py"</span>, <span class="s">"apply_discount"</span>,
-    preconditions=[<span class="s">"price &gt;= 0"</span>, <span class="s">"percent_off &gt;= 0"</span>],
-    postconditions=[<span class="s">"result &gt;= 0"</span>],
-    config=<span class="f">Config</span>(max_executions=300, timeout=2.0),
-)
-
-<span class="c"># 'proven' | 'unconfirmed' | 'no_valid_input' | 'skipped'</span>
-<span class="f">print</span>(report.status)
-
-<span class="k">if</span> report.certificate:
-    <span class="f">print</span>(report.certificate.rule)        <span class="c"># what it broke</span>
-    <span class="f">print</span>(report.certificate.args)        <span class="c"># the failing input</span></code></pre>
+scan = <span class="f">scan_path</span>(<span class="s">"examples/fulfillment"</span>, config=<span class="f">Config</span>(max_executions=32))
+<span class="k">for</span> report <span class="k">in</span> scan.reports:
+    <span class="f">print</span>(report.file, report.function, report.status)
+    <span class="k">if</span> report.certificate:
+        <span class="f">print</span>(report.certificate.reproduce(), report.certificate.rule)
+<span class="k">for</span> error <span class="k">in</span> scan.errors:
+    <span class="f">print</span>(error.file, error.error)</code></pre>
         </div>
       </div>
     </div>
@@ -602,8 +605,8 @@ report = <span class="f">investigate</span>(
     <div class="sec-head">
       <h2 class="reveal">Install</h2>
       <p class="reveal" data-reveal-delay="1">
-        Python 3.10 or newer is the whole requirement. There is nothing to compile and nothing
-        to download.
+        Install the Python source checkout with Python 3.10 or newer. Buggy has no runtime
+        dependencies and needs no Node build.
       </p>
     </div>
 
@@ -650,9 +653,9 @@ ln -sf ~/.buggy-venv/bin/buggy-mcp ~/.local/bin/buggy-mcp</code></pre>
         <div>
           <h3>Find a bug</h3>
           <div class="code code--sm">
-            <button class="copy" data-copy aria-label="Copy investigate command">Copy</button>
-<pre><code>buggy functions src/pricing.py
-buggy investigate apply_discount -f src/pricing.py --post <span class="s">'result &gt;= 0'</span></code></pre>
+            <button class="copy" data-copy aria-label="Copy inventory and scan commands">Copy</button>
+<pre><code>buggy functions examples/fulfillment/dispatch/billing/settlement.py
+buggy scan examples/fulfillment --budget 32</code></pre>
           </div>
           <p class="install__hint">
             Or skip installing entirely: <code>PYTHONPATH=. python3 -m buggy.cli --help</code>
@@ -690,7 +693,10 @@ buggy investigate apply_discount -f src/pricing.py --post <span class="s">'resul
         <h3 class="status__h status__h--on">Working and tested</h3>
         <ul class="list list--good">
           <li>Function and class inspection via <code>ast</code>, with a stated reason for anything skipped</li>
-          <li>Annotation-driven input generation, edge cases before randoms</li>
+          <li>Source encodings and overloads: inventory, proof, repair, and replay use the same source and concrete definition; ambiguous names are skipped</li>
+          <li>File or directory scans with per-function budgets, path-ordered results, and separate inspection errors</li>
+          <li>Regular packages with <code>__init__.py</code> load under their dotted names; relative imports and re-exports see the same module, including during repair</li>
+          <li>Integer candidates include 99, 100, and 101. Each required keyword-only parameter gets one value, reused rather than varied; optional keywords keep their defaults</li>
           <li>A reusable worker process at about 0.015 ms per call, with timeout, kill-and-respawn and <code>RLIMIT_CPU</code></li>
           <li>Five oracles: timeout, crash, postcondition, non-finite, determinism</li>
           <li>Propagation and type-confusion ranking, so the interesting failure is reported</li>
@@ -698,7 +704,7 @@ buggy investigate apply_discount -f src/pricing.py --post <span class="s">'resul
           <li>Instance methods, with the receiver inferred from <code>__init__</code> or pinned by hand</li>
           <li>A Python specification language with a restricted evaluator</li>
           <li>Repair with execution-verified verdicts</li>
-          <li>Recording, <code>recheck</code>, and pytest export</li>
+          <li>Opt-in recording of positional arguments, supplied keywords, and receiver; exact-call replay and pytest export</li>
           <li>CLI, MCP server, and an importable API</li>
         </ul>
       </div>
@@ -736,7 +742,7 @@ buggy investigate apply_discount -f src/pricing.py --post <span class="s">'resul
 <section class="cta">
   <div class="wrap cta__inner reveal">
     <h2>Point it at your riskiest function.</h2>
-    <p>If there is an input that breaks it, you will have the input — not a warning.</p>
+    <p>When a failure survives all three checks, the report gives you the exact call to run.</p>
     <div class="cta__actions">
       <a class="btn btn--primary" href="https://github.com/himanshusaini-afk/buggy">Open the repository</a>
       <a class="btn btn--ghost" href="#install">Install</a>

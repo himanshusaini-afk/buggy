@@ -21,11 +21,13 @@ from typing import Any, Sequence
 from . import __version__
 from .inspection import (
     SourceSyntaxError,
-    describe_unsupported,
     find_classes,
     find_functions,
+    function_support,
+    read_source,
 )
 from .prove import Config, investigate
+from .scanning import scan_path
 from .repair import propose
 from .store import Store, project_root_for, to_pytest
 from .models import Certificate, OracleKind, Report
@@ -84,13 +86,11 @@ def _dump(payload: Any) -> None:
 def cmd_functions(args: argparse.Namespace) -> int:
     path = Path(args.file)
     try:
-        source = path.read_text(encoding="utf-8")
+        source = read_source(path)
+        functions = find_functions(source, str(path))
     except OSError as exc:
         warn(paint("red", "error: ") + str(exc))
         return 1
-
-    try:
-        functions = find_functions(source, str(path))
     except SourceSyntaxError as exc:
         if args.json:
             _dump({"error": str(exc), "type": "SyntaxError"})
@@ -100,8 +100,7 @@ def cmd_functions(args: argparse.Namespace) -> int:
 
     classes = find_classes(source, str(path))
     entries = []
-    for info in functions:
-        reason = describe_unsupported(info, classes)
+    for info, reason in function_support(functions, classes):
         entries.append({
             "name": info.qualified_name,
             "kind": info.kind,
@@ -144,21 +143,6 @@ def cmd_functions(args: argparse.Namespace) -> int:
     return 0
 
 
-def _reproduction(cert) -> str:
-    """The exact call a reader can paste into a REPL.
-
-    For an instance method this must include the construction, because
-    ``total(0)`` is not something anyone can run; ``Cart([1, 2]).total(0)`` is.
-    A certificate the reader cannot re-run is not evidence.
-    """
-    call_args = ", ".join(repr(a) for a in cert.args)
-    receiver = cert.receiver
-    if receiver is not None and receiver.needed:
-        owner, _, method = cert.function.rpartition(".")
-        return f"{receiver.render(owner or cert.function)}.{method}({call_args})"
-    return f"{cert.function}({call_args})"
-
-
 def _print_report(report: Report, verbose: bool) -> None:
     style = _STATUS_STYLE.get(report.status, "dim")
     print()
@@ -180,6 +164,8 @@ def _print_report(report: Report, verbose: bool) -> None:
             print(f"    built on    {paint('cyan', cert.receiver.render(owner))}"
                   + paint("dim", "  (rebuilt for every call)"))
         print(f"    input       {paint('cyan', repr(cert.args))}")
+        if cert.kwargs:
+            print(f"    kwargs      {paint('cyan', repr(cert.kwargs))}")
         print(f"    result      {cert.observed!r}")
         print(f"    broke       {paint('red', cert.rule)}")
         if cert.detail:
@@ -190,7 +176,7 @@ def _print_report(report: Report, verbose: bool) -> None:
                            f"  at {cert.reproducible_at}"))
         print()
         print("  " + paint("dim", "Call it yourself to see it fail:"))
-        print(f"    {paint('cyan', _reproduction(cert))}")
+        print(f"    {paint('cyan', cert.reproduce())}")
 
     if report.note:
         print()
@@ -285,6 +271,7 @@ def cmd_repair(args: argparse.Namespace) -> int:
         python=args.python,
     )
 
+    source = read_source(args.file)
     if args.json:
         _dump({
             "function": result.function,
@@ -292,15 +279,13 @@ def cmd_repair(args: argparse.Namespace) -> int:
             "certificate": result.certificate,
             "candidates": [
                 {"patch": p, "evidence": e, "verdict": e.verdict,
-                 "reason": e.reason, "diff": p.diff(
-                     Path(args.file).read_text(encoding="utf-8"))}
+                 "reason": e.reason, "diff": p.diff(source)}
                 for p, e in result.candidates
             ],
         })
         return 0
 
     _print_report(report, args.verbose)
-    source = Path(args.file).read_text(encoding="utf-8")
 
     print(paint("bold", f"  Candidate fixes ({len(result.candidates)})"))
     print(paint("dim", "  " + "-" * 70))
@@ -416,9 +401,10 @@ def cmd_recheck(args: argparse.Namespace) -> int:
 
         results = store.recheck(timeout=args.timeout, function=args.function,
                                 python=args.python)
+        regressions = [r for r in results if r.is_regression]
         if args.json:
             _dump({"checked": len(results), "results": results})
-            return 0
+            return 1 if regressions else 0
 
         print()
         print(paint("bold", f"  rechecked {len(results)} recorded defect(s)"))
@@ -434,7 +420,6 @@ def cmd_recheck(args: argparse.Namespace) -> int:
         print(paint("dim", "  " + "-" * 70))
         print("  " + ", ".join(f"{n} {name}" for name, n in sorted(counts.items())))
 
-        regressions = [r for r in results if r.is_regression]
         if regressions:
             print()
             print("  " + paint("red", f"{len(regressions)} REGRESSION(S)")
@@ -478,34 +463,28 @@ def cmd_export(args: argparse.Namespace) -> int:
 
 def cmd_scan(args: argparse.Namespace) -> int:
     path = Path(args.file)
-    try:
-        source = path.read_text(encoding="utf-8")
-        functions = find_functions(source, str(path))
-    except (OSError, SourceSyntaxError) as exc:
-        warn(paint("red", "error: ") + str(exc))
-        return 1
-
     config = Config(
         max_executions=args.budget, timeout=args.timeout,
         determinism_checks=args.determinism, python=args.python,
         receiver=args.receiver,
     )
+    try:
+        scan = scan_path(args.file, preconditions=args.pre, postconditions=args.post,
+                         config=config, include_unsupported=args.json)
+    except (OSError, SourceSyntaxError) as exc:
+        warn(paint("red", "error: ") + str(exc))
+        return 1
 
-    classes = find_classes(source, str(path))
-    post = args.post or []
-    reports: list[Report] = []
-    for info in functions:
-        if describe_unsupported(info, classes) is not None and not args.json:
-            continue
-        reports.append(investigate(
-            path, info.qualified_name,
-            preconditions=args.pre, postconditions=post, config=config,
-        ))
-
+    reports = scan.reports
     if args.json:
-        _dump({"file": str(path), "reports": reports})
-        return 0
+        payload = {"file": str(path), "reports": reports}
+        if scan.is_directory:
+            payload["errors"] = scan.errors
+        _dump(payload)
+        return int(bool(scan.errors))
 
+    for error in scan.errors:
+        warn(paint("red", "error: ") + f"{error.file}: {error.error}")
     proven = [r for r in reports if r.status == "proven"]
     print()
     print(paint("bold", f"  {path}"))
@@ -513,12 +492,18 @@ def cmd_scan(args: argparse.Namespace) -> int:
     for r in reports:
         style = _STATUS_STYLE.get(r.status, "dim")
         mark = paint("red", "[fail]") if r.status == "proven" else (
-            paint("green", "[pass]") if r.status == "unconfirmed"
-            else paint("yellow", "[skip]")
+            paint("dim", "[?]") if r.status == "unconfirmed" else paint("yellow", "[skip]")
         )
-        trigger = repr(r.certificate.args) if r.certificate else ""
-        print(f"  {mark} {r.function:<28} {paint(style, r.status):<22} "
+        cert = r.certificate
+        trigger = ""
+        if cert:
+            trigger = (cert.reproduce() if cert.kwargs or (cert.receiver and cert.receiver.needed)
+                       else repr(cert.args))
+        label = f"{Path(r.file).relative_to(path)}:{r.function}" if scan.is_directory else r.function
+        print(f"  {mark} {label:<28} {paint(style, r.status):<22} "
               f"{paint('cyan', trigger)}")
+        if scan.is_directory and r.status == "skipped" and r.note:
+            print(paint("dim", f"      {r.note}"))
         if r.certificate:
             print(paint("dim", f"      broke: {r.certificate.rule}"))
         for w in r.warnings:
@@ -526,8 +511,10 @@ def cmd_scan(args: argparse.Namespace) -> int:
     print(paint("dim", "  " + "-" * 70))
     print(f"  {len(proven)} proven, {len(reports) - len(proven)} not confirmed, "
           f"of {len(reports)} investigated")
+    if scan.errors:
+        print(f"  {len(scan.errors)} path error(s); those paths could not be investigated")
     print()
-    return 0
+    return int(bool(scan.errors))
 
 
 # --- Entry point ---
@@ -629,8 +616,8 @@ def build_parser() -> argparse.ArgumentParser:
     shared(p_export)
     p_export.set_defaults(handler=cmd_export)
 
-    p_scan = sub.add_parser("scan", help="investigate every function in a file")
-    p_scan.add_argument("file")
+    p_scan = sub.add_parser("scan", help="investigate functions in a Python file or directory")
+    p_scan.add_argument("file", metavar="PATH")
     p_scan.add_argument("--pre", action="append", default=[], metavar="EXPR")
     p_scan.add_argument("--post", action="append", default=[], metavar="EXPR")
     shared(p_scan)

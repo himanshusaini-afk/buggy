@@ -14,7 +14,7 @@ import json
 import math
 from typing import Any
 
-from .specs import Condition, build_bindings
+from .specs import Condition, build_bindings, compile_condition
 from .models import (
     SEVERITY_NORMAL,
     SEVERITY_PROPAGATED,
@@ -41,6 +41,10 @@ __all__ = [
     "is_type_confusion",
     "outcomes_differ",
 ]
+
+
+# Use the same number of runs when certifying and replaying nondeterminism.
+NONDETERMINISM_ATTEMPTS = 5
 
 
 ENVIRONMENT_EXCEPTIONS: frozenset[str] = frozenset({
@@ -199,8 +203,15 @@ def _contains_non_finite(value: Any, depth: int = 0) -> bool:
     return False
 
 
+def _non_finite_input(args: list[Any], receiver_args: tuple[Any, ...],
+                      kwargs: dict[str, Any] | None) -> bool:
+    return (_contains_non_finite(args) or _contains_non_finite(receiver_args)
+            or _contains_non_finite(kwargs))
+
+
 def check_non_finite(result: ExecResult, args: list[Any],
-                     receiver_args: tuple[Any, ...] = ()) -> Violation | None:
+                     receiver_args: tuple[Any, ...] = (), *,
+                     kwargs: dict[str, Any] | None = None) -> Violation | None:
     """A NaN or infinite result, from finite inputs.
 
     Checked without being asked, because a NaN result is almost never intended
@@ -224,7 +235,7 @@ def check_non_finite(result: ExecResult, args: list[Any],
     value = result.value
     if isinstance(value, bool) or not isinstance(value, float):
         return None
-    if _contains_non_finite(args) or _contains_non_finite(list(receiver_args)):
+    if _non_finite_input(args, receiver_args, kwargs):
         return None
     if math.isnan(value):
         return Violation(OracleKind.NON_FINITE, args, value,
@@ -243,6 +254,8 @@ def check_postconditions(
     args: list[Any],
     parameter_names: tuple[str, ...],
     receiver_args: tuple[Any, ...] = (),
+    *,
+    kwargs: dict[str, Any] | None = None,
 ) -> tuple[Violation | None, list[tuple[Condition, ConditionResult]]]:
     """Evaluate every postcondition against the return value.
 
@@ -266,7 +279,7 @@ def check_postconditions(
         ]
 
     bindings = build_bindings(parameter_names, args, result.value,
-                              include_result=True)
+                              include_result=True, kwargs=kwargs)
     outcomes = [(c, c.evaluate(bindings)) for c in conditions]
 
     for condition, outcome in outcomes:
@@ -278,9 +291,8 @@ def check_postconditions(
         # otherwise `apply_discount(inf, 100)` returning NaN masks the negative
         # price at (1, 101), which is the finding the user can act on.
         propagated = (
-            (_contains_non_finite(args)
-             or _contains_non_finite(list(receiver_args)))
-            and _contains_non_finite(result.value)
+            _contains_non_finite(result.value)
+            and _non_finite_input(args, receiver_args, kwargs)
         )
         return (
             Violation(
@@ -295,6 +307,33 @@ def check_postconditions(
             outcomes,
         )
     return None, outcomes
+
+
+def _matches_failure(
+    kind: OracleKind, rule: str, result: ExecResult, args: list[Any],
+    names: tuple[str, ...], postconditions: list[Condition],
+    receiver_args: tuple[Any, ...], *, kwargs: dict[str, Any] | None,
+) -> bool:
+    """Did this call break the recorded rule? Shared by proof and patch replay."""
+    if kind is OracleKind.CRASH:
+        return (result.outcome is Outcome.RAISED and not is_environment_error(result)
+                and rule == f"must not raise {result.exception_type}")
+    if kind is OracleKind.TIMEOUT:
+        return result.outcome is Outcome.TIMEOUT
+    if kind is OracleKind.NON_FINITE:
+        found = check_non_finite(result, args, receiver_args, kwargs=kwargs)
+        return found is not None and found.rule == rule
+    if kind is OracleKind.POSTCONDITION:
+        # Another postcondition might fail first, or the caller may not have
+        # supplied the original list. Only this certificate's rule matters.
+        condition = next((c for c in postconditions if c.source == rule), None)
+        found, _ = check_postconditions(
+            [condition or compile_condition(rule)], result, args, names,
+            receiver_args, kwargs=kwargs,
+        )
+        return found is not None
+    # A single call cannot demonstrate nondeterminism.
+    return False
 
 
 # --- Comparing outcomes ---

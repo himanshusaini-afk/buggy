@@ -37,11 +37,13 @@ from typing import Any, Callable
 from . import __version__
 from .inspection import (
     SourceSyntaxError,
-    describe_unsupported,
     find_classes,
     find_functions,
+    function_support,
+    read_source,
 )
 from .prove import Config, investigate
+from .scanning import scan_path
 from .repair import propose
 from .store import Store, project_root_for
 
@@ -117,7 +119,7 @@ TOOLS: list[dict[str, Any]] = [
             "Prove whether a Python function has a defect, by executing it on "
             "generated inputs. Returns a certificate naming the exact failing "
             "call, verified three ways: the input satisfied the preconditions, "
-            "the failure was re-observed in a fresh process, and it recurred on "
+            "the failure was re-observed on a fresh call, and it recurred on "
             "repeat attempts. A proven finding is reproducible by hand. "
             "'unconfirmed' means no failing input was found within the budget "
             "and is NOT a proof of safety. Use this before editing a risky "
@@ -214,16 +216,16 @@ TOOLS: list[dict[str, Any]] = [
     {
         "name": "buggy_scan",
         "description": (
-            "Investigate every supported function in a Python file and return "
-            "one line per function. Use it to triage a file you are unfamiliar "
-            "with. Note that any preconditions and postconditions apply to all "
-            "functions alike, which is blunt; investigate individually for "
-            "anything that matters."
+            "Investigate supported functions in a Python file or recursively in "
+            "an explicit directory. Discovery does not execute code, but each "
+            "investigation loads and runs the target in a fresh worker. Conditions "
+            "and the input budget apply to each function. Directory results "
+            "identify the file and list inspection errors separately."
         ),
         "inputSchema": {
             "type": "object",
             "properties": {
-                "file": _FILE,
+                "file": {"type": "string", "description": "Explicit Python file or directory path."},
                 "preconditions": _PRE, "postconditions": _POST,
                 "budget": _BUDGET, "timeout": _TIMEOUT,
             },
@@ -257,7 +259,7 @@ def _plain(value: Any) -> Any:
     return repr(value)
 
 
-def _target_file(args: dict[str, Any]) -> Path:
+def _target_file(args: dict[str, Any], *, allow_directory: bool = False) -> Path:
     """Resolve and check the `file` argument.
 
     Checked up front so a mistyped path comes back as a tool error the agent
@@ -272,6 +274,8 @@ def _target_file(args: dict[str, Any]) -> Path:
     if not path.exists():
         raise OSError(f"no such file: {path}")
     if path.is_dir():
+        if allow_directory:
+            return path
         raise OSError(f"expected a Python file, got a directory: {path}")
     if path.suffix != ".py":
         raise OSError(f"expected a .py file, got: {path}")
@@ -284,16 +288,6 @@ def _config(args: dict[str, Any]) -> Config:
         timeout=float(args.get("timeout") or 2.0),
         receiver=args.get("receiver"),
     )
-
-
-def _reproduction(certificate: Any) -> str:
-    """The call a human can paste into a REPL to see the failure."""
-    call_args = ", ".join(repr(a) for a in certificate.args)
-    receiver = certificate.receiver
-    if receiver is not None and receiver.needed:
-        owner, _, method = certificate.function.rpartition(".")
-        return f"{receiver.render(owner or certificate.function)}.{method}({call_args})"
-    return f"{certificate.function}({call_args})"
 
 
 def _report_payload(report: Any) -> dict[str, Any]:
@@ -318,11 +312,12 @@ def _report_payload(report: Any) -> dict[str, Any]:
         c = report.certificate
         out["certificate"] = {
             "input": _plain(c.args),
+            "kwargs": _plain(c.kwargs),
             "observed": _plain(c.observed),
             "broke": c.rule,
             "kind": c.kind.value,
             "detail": c.detail,
-            "reproduce": _reproduction(c),
+            "reproduce": c.reproduce(),
             "built_on": (c.receiver.render(c.function.rpartition(".")[0])
                          if c.receiver is not None and c.receiver.needed else None),
             "verified": {
@@ -343,11 +338,10 @@ def _report_payload(report: Any) -> dict[str, Any]:
 
 def tool_functions(args: dict[str, Any]) -> dict[str, Any]:
     path = _target_file(args)
-    source = path.read_text(encoding="utf-8")
+    source = read_source(path)
     classes = find_classes(source, str(path))
     entries = []
-    for info in find_functions(source, str(path)):
-        reason = describe_unsupported(info, classes)
+    for info, reason in function_support(find_functions(source, str(path)), classes):
         entries.append({
             "name": info.qualified_name,
             "kind": info.kind,
@@ -417,7 +411,7 @@ def tool_repair(args: dict[str, Any]) -> dict[str, Any]:
         postconditions=args.get("postconditions"),
         timeout=config.timeout,
     )
-    source = path.read_text(encoding="utf-8")
+    source = read_source(path)
     payload["candidates"] = [
         {
             "verdict": evidence.verdict,
@@ -492,35 +486,32 @@ def tool_recheck(args: dict[str, Any]) -> dict[str, Any]:
 
 
 def tool_scan(args: dict[str, Any]) -> dict[str, Any]:
-    path = _target_file(args)
-    source = path.read_text(encoding="utf-8")
-    classes = find_classes(source, str(path))
-    config = _config(args)
+    path = _target_file(args, allow_directory=True)
+    scan = scan_path(path, config=_config(args),
+                     preconditions=args.get("preconditions"),
+                     postconditions=args.get("postconditions"))
 
     rows = []
     proven = 0
-    for info in find_functions(source, str(path)):
-        if describe_unsupported(info, classes) is not None:
-            continue
-        report = investigate(
-            path, info.qualified_name,
-            preconditions=args.get("preconditions"),
-            postconditions=args.get("postconditions"),
-            config=config,
-        )
+    for report in scan.reports:
         if report.status == "proven":
             proven += 1
         row = {"function": report.function, "status": report.status}
+        if scan.is_directory:
+            row["file"] = report.file
         if report.certificate is not None:
             row["input"] = _plain(report.certificate.args)
             row["broke"] = report.certificate.rule
-            row["reproduce"] = _reproduction(report.certificate)
+            row["reproduce"] = report.certificate.reproduce()
         if report.note:
             row["note"] = report.note
         rows.append(row)
 
-    return {"file": str(path), "investigated": len(rows), "proven": proven,
-            "results": rows}
+    payload = {"file": str(path), "investigated": len(rows), "proven": proven,
+               "results": rows}
+    if scan.is_directory:
+        payload["errors"] = _plain(scan.errors)
+    return payload
 
 
 HANDLERS: dict[str, Callable[[dict[str, Any]], dict[str, Any]]] = {

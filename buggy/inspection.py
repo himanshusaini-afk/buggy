@@ -20,6 +20,9 @@ from __future__ import annotations
 
 import ast
 import re
+import tokenize
+from collections.abc import Iterator
+from pathlib import Path
 
 from .models import ClassInfo, FunctionInfo, Parameter, ParamKind, Signature
 
@@ -32,14 +35,35 @@ __all__ = [
     "parse",
     "describe_unsupported",
     "typevar_names",
+    "read_source",
+    "function_support",
     "SourceSyntaxError",
+    "AmbiguousFunctionError",
 ]
 
 _RECEIVERS = ("self", "cls")
+_MULTIPLE_IMPLEMENTATIONS = "multiple implementations share this qualified name in the file"
 
 
 class SourceSyntaxError(SyntaxError):
     """The target file is not valid Python. Reported with line and column."""
+
+
+class AmbiguousFunctionError(ValueError):
+    """A name can bind to more than one concrete definition in this file."""
+
+
+def read_source(path: str | Path) -> str:
+    """Read Python source using its encoding cookie or UTF-8 BOM, as Python does."""
+    try:
+        with tokenize.open(path) as stream:
+            return stream.read()
+    except UnicodeError as exc:
+        raise OSError(f"could not decode {path}: {exc}") from exc
+    except SyntaxError as exc:  # invalid or conflicting encoding cookie
+        raise SourceSyntaxError(
+            f"{path}:{exc.lineno or 0}:{exc.offset or 0}: {exc.msg}"
+        ) from exc
 
 
 def parse(source: str, filename: str = "<target>") -> ast.Module:
@@ -311,28 +335,49 @@ def find_functions(source: str, filename: str = "<target>") -> list[FunctionInfo
     return found
 
 
+def _implementations(functions: list[FunctionInfo]) -> dict[str, FunctionInfo | None]:
+    """Index reachable concrete bodies by qualified name. None means ambiguous."""
+    by_name: dict[str, FunctionInfo | None] = {}
+    for info in functions:
+        if not info.is_nested and not info.is_stub:
+            name = info.qualified_name
+            by_name[name] = None if name in by_name else info
+    return by_name
+
+
 def find_function(
     source: str,
     name: str,
     filename: str = "<target>",
 ) -> FunctionInfo | None:
-    """Locate one function by bare or qualified name.
+    """Locate one function by bare or qualified name, preferring its concrete body.
 
-    A bare name matches a module-level function first, so ``usage`` prefers the
-    top-level ``usage`` over ``Budget.usage``. Pass the qualified name to be
-    unambiguous.
+    A bare name prefers a module-level function over a method. Without an
+    implementation, return the declaration so the caller can explain the skip.
+    Raise AmbiguousFunctionError when distinct bodies may bind the same name.
     """
     functions = find_functions(source, filename)
-    for fn in functions:
-        if fn.qualified_name == name:
-            return fn
-    exact = [fn for fn in functions if fn.name == name]
-    if not exact:
+    match = next((f for f in functions if f.qualified_name == name), None)
+    if match is None:
+        match = next((f for f in functions if f.name == name), None)
+    if match is None:
         return None
-    for fn in exact:
-        if "." not in fn.qualified_name:
-            return fn
-    return exact[0]
+    implementation = _implementations(functions).get(match.qualified_name, match)
+    if implementation is None:
+        raise AmbiguousFunctionError(f"{match.qualified_name}: {_MULTIPLE_IMPLEMENTATIONS}")
+    return implementation
+
+
+def function_support(
+    functions: list[FunctionInfo], classes: dict[str, ClassInfo], *, receiver_supplied: bool = False,
+) -> Iterator[tuple[FunctionInfo, str | None]]:
+    """Yield each declaration and its static skip reason, in source order."""
+    implementations = _implementations(functions)
+    for info in functions:
+        reason = describe_unsupported(info, classes, receiver_supplied=receiver_supplied)
+        if reason is None and implementations[info.qualified_name] is None:
+            reason = _MULTIPLE_IMPLEMENTATIONS
+        yield info, reason
 
 
 def function_source(source: str, info: FunctionInfo) -> str:

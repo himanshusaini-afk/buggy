@@ -1,0 +1,13 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "buggy-fulfillment-example"
+version = "0.1.0"
+requires-python = ">=3.10"
+description = "A multi-depot fulfillment and freight settlement example for Buggy"
+dependencies = []
+
+[tool.setuptools.packages.find]
+include = ["dispatch", "dispatch.*"]

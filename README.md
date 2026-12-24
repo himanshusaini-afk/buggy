@@ -4,32 +4,42 @@ Finds a real failing input for a Python function by executing it, verifies the
 failure three ways, and hands you a certificate naming the exact call that
 breaks it.
 
-```
-$ buggy investigate budget_usage -f budget.py --post 'math.isfinite(result)'
+From the repository root (CLI excerpt):
 
-  budget_usage  (budget.py)
-  ----------------------------------------------------------------------
+```
+$ buggy investigate unit_charge -f examples/fulfillment/dispatch/billing/settlement.py
+
   status      proven
 
   Certificate of failure
     input       [0, 0]
+    kwargs      {'quantum': 1}
     broke       must not raise ZeroDivisionError
-    detail      ZeroDivisionError: division by zero
     reproduced  3/3
 
   Call it yourself to see it fail:
-    budget_usage(0, 0)
+    unit_charge(0, 0, quantum=1)
 ```
 
-**Pure Python, no dependencies, and no Node.** Everything here is standard
-library. This project began as a TypeScript tool; that implementation was
-removed once this one surpassed it, and is preserved at the `ts-final` tag.
+**Pure Python, no runtime dependencies, and no Node.** Buggy's core uses the
+standard library. This project began as a TypeScript tool; that implementation is
+preserved at the `ts-final` tag.
 See [History](#history) for what happened and why.
 
-**Status: early.** Proving, repair, recording and the MCP server work and are
-tested. See
-[What exists today](#what-exists-today) - that section is the project's
-credibility and is kept honest.
+**Status: early.** This guide describes the Python source checkout: investigate a
+function, scan a file or directory, and record a failing call to recheck it or
+export it as a pytest test. See [What exists today](#what-exists-today) for limits.
+
+Try the [fulfillment walkthrough](examples/fulfillment/) from the repository root:
+
+```bash
+python3 -m examples.run_fulfillment
+```
+
+The walkthrough always exports the regression tests. Install the optional `dev`
+extra in your test environment (`python3 -m pip install -e '.[dev]'`) to watch
+pytest fail on the defects and pass on the fixes. The [examples index](examples/README.md)
+also links to the historical comparison fixture.
 
 ## Install
 
@@ -49,12 +59,12 @@ ln -sf ~/.buggy-venv/bin/buggy     ~/.local/bin/buggy
 ln -sf ~/.buggy-venv/bin/buggy-mcp ~/.local/bin/buggy-mcp
 ```
 
-Check `~/.local/bin` is on your `PATH` (`echo $PATH`), then from any directory:
+With `~/.local/bin` on your `PATH`, try the package from the repository root:
 
 ```bash
-buggy functions src/pricing.py
-buggy investigate apply_discount -f src/pricing.py \
-  --pre 'price >= 0' --post 'result >= 0'
+target=examples/fulfillment/dispatch/billing/settlement.py
+buggy functions "$target"
+buggy investigate unit_charge -f "$target" --pre 'quantum > 0'
 ```
 
 Or run it without installing anything:
@@ -97,10 +107,10 @@ An absolute path rather than a bare `buggy-mcp`, because an unrelated npm
 package publishes commands with the same two names, and npm's global prefix
 usually sits ahead of `~/.local/bin` on `PATH`.
 
-`buggy_functions` and `buggy_recall` only read your code. The other four tools
-prove a defect by importing the target module and executing it, which runs its
-top-level code - so leaving them out of `autoApprove` means you are asked
-first. More variants in
+`buggy_functions` parses a file without importing it; `buggy_recall` reads
+recorded findings. The other four tools can import and execute target code.
+In particular, `buggy_scan` can execute functions across a directory. Leave
+those tools out of `autoApprove` and review the target first. More variants in
 [`mcp-config.example.json`](mcp-config.example.json).
 
 ### If something tells you to install Node
@@ -112,8 +122,8 @@ and there is no `package.json`. Check for yourself:
 python3 -m unittest discover -s tests -t .
 ```
 
-That suite passes in full with no Node installed. The TypeScript implementation
-that did need it was removed; see [History](#history).
+The suite uses Python's standard library. The TypeScript implementation that
+needed Node and its original demos are available at `ts-final`; see [History](#history).
 
 ## Use
 
@@ -167,7 +177,7 @@ interpreter internals.
 | `buggy functions <file>` | lists functions, their signatures, and which are investigable |
 | `buggy investigate <name> -f <file>` | investigates one function |
 | `buggy repair <name> -f <file>` | investigates, then proposes fixes and verifies each by execution |
-| `buggy scan <file>` | investigates every supported function in a file |
+| `buggy scan <path>` | investigates supported functions in one Python file or recursively in a directory |
 | `buggy findings` | lists defects recorded in this project |
 | `buggy recheck` | re-runs every recorded trigger and reports what changed |
 | `buggy export-tests` | writes recorded defects out as pytest cases |
@@ -176,6 +186,32 @@ interpreter internals.
 Useful flags: `--pre` / `--post` (repeatable), `--budget N` (inputs to execute,
 default 300), `--timeout S` (per call, default 2), `--determinism N`,
 `--json`, `--python PATH`, `--record` with `--root PATH`.
+
+### Scan a project
+
+From the repository root:
+
+```bash
+buggy scan examples/fulfillment --budget 32
+```
+
+The budget is per function. If you pass `--pre` or `--post`, the same conditions
+apply to **each function**, using its own parameter names. Use `investigate` when
+a condition belongs to just one function.
+
+Directory scans visit regular `.py` files in path order and functions in source
+order. They skip hidden files and directories, symlinks, `__pycache__`, `build`,
+`dist`, `vendor`, `node_modules`, and virtual environments (`env`, `venv`, `venvs`,
+`virtualenv`, `virtualenvs`, or directories containing `pyvenv.cfg`). An explicit
+symlink target is refused. Discovery does not import code. Investigation starts a
+worker per function; imports, constructors, and calls really run. **Scan only
+code you trust.**
+
+An unreadable path or a syntax error in one file does not discard results from
+other files. Directory `--json` output contains `reports` and a separate `errors`
+list; the CLI exits nonzero on path errors. A module that fails to import instead
+produces a `skipped` function report. `unconfirmed` means no failure was found
+within the budget.
 
 ### Methods
 
@@ -214,28 +250,39 @@ buggy investigate Basket.scaled -f basket.py \
 Here `items` comes from `Basket.__init__` and `factor` from the method. On a name
 clash the method's parameter wins.
 
-When `__init__` takes only `*args`, or rejects everything tried, pass a receiver
-yourself:
+If you want to pin the receiver instead of searching constructor inputs, pass
+an expression. For example, this credit must not produce a negative fee:
 
 ```bash
-buggy investigate Session.retry -f session.py --receiver 'Session("localhost", 8080)'
+buggy investigate FreightCredit.apply -f examples/fulfillment/dispatch/billing/credits.py \
+  --receiver 'FreightCredit(101)' --pre 'fee_cents > 0' --post 'result >= 0'
 ```
 
-A failure inside `__init__` is reported as a setup problem, never as a defect in
-the method under test.
+The failing call is `FreightCredit(101).apply(1)`. A failure inside `__init__`
+is reported as a setup problem, never as a defect in the method under test.
 
-Functions in a package are loaded with their package context, so a module whose
-first line is `from .rates import rate` works. This is not a detail: without it,
-140 of the 149 analysable functions in buggy's own source reported "the module
-failed to load", while every fixture passed because fixtures are standalone
-files. Required keyword-only parameters are supplied by name for the same
-reason, since omitting them raised `missing a required keyword-only argument`,
-a harness artifact indistinguishable from a defect.
+### Packages and keyword-only arguments
 
-Still out of reach, each refused with a reason rather than silently reported
-clean: special methods (`__init__`, `__add__`, ...), properties, `async` functions,
-functions nested inside other functions, and `typing.overload` signatures,
-which are not the implementation that runs. On the stdlib's `statistics`
+In a regular package (directories with `__init__.py`), Buggy loads the target
+under its dotted import name. For example, `dispatch.billing.unit_charge` and
+`dispatch.billing.settlement.unit_charge` refer to the same function, including
+when a sibling imports the candidate source during repair. A package initializer
+loads as the package itself. This does not infer namespace packages without
+`__init__.py`.
+
+For a target like `unit_charge(fee_cents, units, *, quantum)`, Buggy chooses
+one value for the required keyword-only `quantum` and passes it by name on
+every call. It does not search a range of keyword values. Optional keyword-only
+arguments keep their defaults. Conditions can use supplied keyword names, and
+the certificate keeps the values actually passed.
+
+Buggy reads Python source encodings and UTF-8 BOMs the same way for inventory,
+proof, repair, and replay. For `@overload`, it investigates the concrete body,
+not the signature stubs. If several concrete bodies can bind the same name in
+a file, it reports the ambiguity instead of guessing.
+
+Still out of reach, each refused with a reason: special methods (`__init__`,
+`__add__`, ...), properties, `async` functions, and functions nested inside other functions. On the stdlib's `statistics`
 module, 54 of 81 functions are investigable.
 
 ### Measured on real projects
@@ -273,23 +320,44 @@ them could have come from a fixture.
 
 ```python
 from buggy.prove import Config, investigate
+from buggy.scanning import scan_path
+
+config = Config(max_executions=32)
+scan = scan_path("examples/fulfillment", config=config)
+for item in scan.reports:
+    print(item.file, item.function, item.status)
+for error in scan.errors:
+    print(error.file, error.error)
 
 report = investigate(
-    "budget.py", "budget_usage",
-    preconditions=["budget >= 0"],
-    postconditions=["result >= 0"],
-    config=Config(max_executions=500, timeout=1.0),
+    "examples/fulfillment/dispatch/billing/settlement.py", "unit_charge",
+    preconditions=["fee_cents >= 0 and units >= 0 and quantum > 0"],
+    config=config,
 )
-
-if report.status == "proven":
-    cert = report.certificate
-    print(f"{cert.function}{tuple(cert.args)} broke {cert.rule}")
-
-for warning in report.warnings:       # specifications that did not run
+if report.certificate:
+    print(report.certificate.reproduce())  # unit_charge(0, 0, quantum=1)
+    print(report.certificate.rule)
+for warning in report.warnings:
     print(warning.condition, warning.reason)
 ```
 
-`investigate_file` investigates a whole module while reusing one worker.
+`scan_path` accepts a file or directory. Its `preconditions` and `postconditions`
+apply to each function. Set `include_unsupported=True` for reports on statically
+unsupported functions as well as runtime skips. An invalid explicit file raises
+an inspection error rather than returning a partial directory result.
+`buggy.prove.investigate_file` remains the single-module API; by default it
+reuses one worker and accepts function-specific `specs`.
+
+For an inventory without importing a file:
+
+```python
+from buggy.inspection import find_classes, find_functions, function_support, read_source
+
+path = "examples/fulfillment/dispatch/billing/credits.py"
+source = read_source(path)  # honors the file's Python encoding declaration
+for definition, reason in function_support(find_functions(source), find_classes(source)):
+    print(definition.qualified_name, reason or "investigable")
+```
 
 ### Repair
 
@@ -355,14 +423,24 @@ guard reaches through `self`.
 
 ### Remembering what was found
 
-A certificate names an exact call that failed, which means it can be run again.
-So instead of keeping notes, `buggy` keeps the triggers and re-executes them:
+Recording stores the positional arguments, the keywords actually supplied, and,
+for a method, its inferred constructor arguments or explicit receiver expression.
+`recheck` and pytest export use the recorded call rather than generating a new
+one. A different receiver or different keyword values identify a different
+finding, even when the positional arguments match.
+
+From the repository root:
 
 ```bash
-buggy investigate budget_usage -f budget.py --record   # store the certificate
-buggy recheck                                          # re-run every trigger
-buggy export-tests -o tests/test_regressions.py        # emit them as pytest
+buggy investigate unit_charge -f examples/fulfillment/dispatch/billing/settlement.py \
+  --pre 'fee_cents >= 0 and units >= 0 and quantum > 0' --record
+buggy findings --root examples/fulfillment
+buggy recheck --root examples/fulfillment --json
+buggy export-tests --root examples/fulfillment   # print the generated pytest module
 ```
+
+Here the call is `unit_charge(0, 0, quantum=1)`. For an instance method it
+also names the object, for example `FreightCredit(101).apply(1)`.
 
 `recheck` reports one of four outcomes per finding, each from an actual
 execution rather than from history:
@@ -372,32 +450,18 @@ execution rather than from history:
 | `still_failing` | the defect is still there |
 | `fixed` | it was observed to pass |
 | `regressed` | it had been observed fixed and is failing again |
-| `unreachable` | the file or function is gone, so the trigger cannot be run |
+| `unreachable` | the call could not be replayed or its rule could not be checked (for example, its arguments no longer bind) |
 
-`regressed` is the outcome worth wiring into CI, and `recheck` exits non-zero
-when it finds one. It is **sticky**: a finding stays regressed until it actually
-passes again, because downgrading it on the next run would let a build go green
-while the defect is still there. `unreachable` is reported rather than counted
-as fixed, since a deleted function is not a repaired one.
+Both `buggy recheck` and `buggy recheck --json` exit with status 1 on a regression.
+The regression is sticky: repeated rechecks do not turn the same failure back
+into `still_failing`. A call Buggy cannot judge is not evidence of a fix.
 
-`export-tests` turns findings into ordinary pytest cases that assert the failure
-is *gone*, so the file passes once the defects are fixed:
-
-```python
-def test_budget_usage_crash_b0b907():
-    """must not raise ZeroDivisionError
-
-    Proven 2026-10-30. Trigger: budget_usage(0, 0)
-    """
-    try:
-        budget_usage(0, 0)
-    except ZeroDivisionError as exc:
-        pytest.fail(f"budget_usage still raises ZeroDivisionError: {exc}")
-```
-
-Asserting the fix rather than the bug is deliberate: a test asserting the defect
-still exists has to be deleted when it is fixed, which is how a regression suite
-rots.
+`export-tests` emits pytest tests that assert the recorded failure is gone. To
+save the output, add `-o path/to/test_regressions.py` (this overwrites the file).
+Run the tests where the target package is importable; for a `src` layout,
+install the project or put `src` on the Python path. If an older finding lacks
+the keyword data needed to call the target, `recheck` reports `unreachable`
+and the exported test skips rather than guessing the arguments.
 
 Recording is **opt-in** (`--record`), and the database lives at
 `.buggy/findings.db` in the project. A tool that inspects your code should not
@@ -409,7 +473,8 @@ walking up out of any package it sits in - the same rule Python uses to decide
 where a package begins. So `buggy investigate -f shoptools/pricing.py --record`
 records into `./.buggy/`, not into `shoptools/.buggy/`. Pass `--root` to choose
 a different directory, and the same value to `findings`, `recheck` and
-`export-tests`.
+`export-tests`. For `src/shoptools/pricing.py` the derived directory is `src`.
+Use `--root .` from the repository root to keep the store there instead.
 
 Deriving it from the file rather than the working directory matters most for the
 MCP server, whose working directory is wherever the client launched it rather
@@ -417,33 +482,29 @@ than the project it was asked about.
 
 ### As an MCP server
 
-`buggy-mcp` speaks MCP over stdio, so an agent can prove and repair defects
-while it works. Copy an entry from
-[`mcp-config.example.json`](mcp-config.example.json); for Kiro that goes in
-`.kiro/settings/mcp.json`.
+`buggy-mcp` speaks MCP over stdio. Use the [editor configuration above](#editor-setup-in-every-project)
+for approval settings, or copy an entry from [`mcp-config.example.json`](mcp-config.example.json).
+To scan the example, send these parameters to `tools/call` (use an absolute path
+if the server did not start at the repository root):
 
 ```json
 {
-  "mcpServers": {
-    "buggy": {
-      "command": "buggy-mcp",
-      "autoApprove": ["buggy_functions", "buggy_investigate", "buggy_scan"]
-    }
-  }
+  "name": "buggy_scan",
+  "arguments": {"file": "examples/fulfillment", "budget": 32}
 }
 ```
 
-Six tools: `buggy_functions`, `buggy_investigate`, `buggy_repair`,
-`buggy_scan`, `buggy_recall` and `buggy_recheck`, mirroring the commands
-above. `buggy_recall` is the one to reach for before editing a risky
-function: it reports defects already proven against it and whether any
-came back. Each returns both human-readable
-text and `structuredContent`, and a certificate always carries a `reproduce`
-field holding the exact call to paste into a REPL.
+`buggy_scan` keeps the argument name `file` for either a file or a directory.
+For a directory, each entry in `results` names its file, and `errors` lists
+paths that could not be inspected. A proven row includes the `reproduce` call.
 
-`buggy_repair` is deliberately **not** in the `autoApprove` list above. It
-writes nothing, but a patch is a change to your code and deserves a human
-glance.
+The six tools are `buggy_functions`, `buggy_investigate`, `buggy_repair`,
+`buggy_scan`, `buggy_recall`, and `buggy_recheck`. Each returns text and
+`structuredContent`. An investigation certificate has `input` (positional
+arguments), `kwargs`, `built_on` for an instance method,
+and `reproduce`, the complete call to run after importing the function or class.
+To record it, pass `record: true` to `buggy_investigate`. Pass the same project
+`root` to `buggy_recall` to read the finding or `buggy_recheck` to execute it.
 
 Implemented against the standard library rather than the official MCP SDK. The
 SDK installs cleanly, but brings 27 transitive packages including a web server
@@ -461,8 +522,12 @@ observed failure, and it is worth being precise about what that buys you:
 
 - the input was **executed**, not inferred
 - it satisfied every stated **precondition** (admissibility)
-- the failure was **observed again** in a fresh process (soundness)
-- it **recurred** in at least 2 of 3 further attempts (reproducibility)
+- the failure was **observed again** on a fresh execution of the same call
+  (soundness). The worker can be reused; module globals are not reset between
+  calls. An instance receiver is rebuilt each time.
+- for a reproducible violation, the same failure **recurred** in at least 2 of
+  3 further attempts. For nondeterminism, Buggy instead checks that repeated
+  calls disagree again.
 
 So a proven finding is a true positive you can reproduce by hand. The other
 statuses are kept distinct on purpose:
@@ -548,11 +613,9 @@ Python support".
 `spec-conditions.ts` compiled conditions with `new Function`, and all three call
 sites caught the failure and continued. So a Python condition raised a JavaScript
 `SyntaxError`, was swallowed, and the investigation reported "no bug found" -
-indistinguishable from genuine safety. Its own example runner, still in
-[`examples/checkout-service/run-buggy.mjs`](examples/checkout-service/run-buggy.mjs),
-documents the workaround in a comment: *"Both are JavaScript expressions even
-for Python targets."* Here, conditions are Python and an unevaluable one is a
-warning.
+indistinguishable from genuine safety. The [runner at `ts-final`](https://github.com/himanshusaini-afk/buggy/blob/ts-final/examples/checkout-service/run-buggy.mjs)
+used JavaScript expressions even for Python targets. Here, conditions are
+Python and an unevaluable one is a warning.
 
 **Execution cost made it unusable at size.** The original wrote four temp files
 and spawned a fresh interpreter per input. Measured on this machine:
@@ -584,9 +647,9 @@ conditions translated to Python:
 | wall clock | 494 s | **0.4 s** |
 
 The extra defect is `apply_discount`, where a discount above 100% returns a
-negative price. It is real and documented in the example's own `WORKFLOW.md`;
-the recorded run missed it for want of an input above 100. `tests/test_prove.py`
-keeps those statuses as a regression baseline.
+negative price. [`tests/test_prove.py`](tests/test_prove.py) checks the Python
+results against that baseline. The [original demos](https://github.com/himanshusaini-afk/buggy/tree/ts-final/examples)
+remain at `ts-final`.
 
 ## What exists today
 
@@ -602,15 +665,22 @@ Wired into the live pipeline and tested:
   three-way verdict (holds / broken / cannot be evaluated)
 - the persistent worker: reused process, protocol isolated from the target's
   stdout, timeout with kill-and-respawn, `RLIMIT_CPU` and `RLIMIT_FSIZE`
-- annotation-driven input generation with Python's hazards, and the one-hot /
-  all-edge / random schedule for wide signatures
+- file and directory scans with per-function budgets and separate path errors;
+  regular packages load under their dotted names, including package initializers
+  and modules imported via re-exports
+- annotation-driven input generation, including integer edges 99, 100, and 101,
+  and the one-hot / all-edge / random schedule for wide signatures; required
+  keyword-only arguments are supplied by name with a fixed value per parameter
 - the five oracles, with propagation and type-confusion ranking
 - three-pillar verification and certificates
 - repair: certificate-driven patch strategies, each verified by execution
   against the four questions above, with regression and overfitting detection
   grounded in observed behaviour rather than a score
+- project-local, opt-in recording of exact calls (positional arguments, supplied
+  keywords, and receiver), replay against the original rule, and pytest export
 - the `functions`, `investigate`, `repair`, `scan`, `findings`, `recheck` and
-  `export-tests` commands, with `--json`
+  `export-tests` commands; `export-tests` prints Python by default (`-o` writes
+  the module and `--json -o` reports what was written)
 - the MCP server: six tools over stdio, stdlib-only, with stdout isolated from
   the protocol so a print in your code cannot break a session
 
@@ -683,7 +753,10 @@ python3 -m unittest discover -s tests -t .    # no installs needed
 pytest
 ```
 
-233 tests, all passing, about 39 seconds. `tests/test_realcode.py` holds the
+319 tests. With the optional `dev` extra installed, all 319 ran with no skips.
+Without pytest, the two pytest-execution tests skip and the fulfillment walkthrough
+reports that it did not execute its exported tests. [`tests/test_fulfillment_lifecycle.py`](tests/test_fulfillment_lifecycle.py)
+exercises the public walkthrough. `tests/test_realcode.py` holds the
 regressions that only a run over real code could find, and is worth reading
 before trusting the fixture suite. `tests/test_prove.py` includes the
 parity baseline against the recorded TypeScript run and is skipped if the

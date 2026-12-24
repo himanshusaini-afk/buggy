@@ -33,6 +33,7 @@ from .inspection import (
     find_classes,
     find_function,
     parse,
+    read_source,
     SourceSyntaxError,
 )
 from .specs import (
@@ -43,6 +44,7 @@ from .specs import (
 )
 from .models import (
     Certificate,
+    ExecResult,
     OracleKind,
     Outcome,
     Receiver,
@@ -380,7 +382,7 @@ class Evidence:
         if not self.parses:
             return "the patched file does not parse"
         if not self.fixes_trigger:
-            return "the proven trigger still fails"
+            return self.note or "the proven trigger still fails"
         if self.regressions:
             args, was, now = self.regressions[0]
             return (
@@ -599,33 +601,46 @@ def _still_failing(
     at all is raised. Turning a ZeroDivisionError into a documented ValueError
     is a legitimate fix, and a patch that does so must not be rejected for it.
     """
-    kind = certificate.kind
+    rule = certificate.rule
+    if certificate.kind is OracleKind.CRASH:
+        # Older certificates can name the exception only in the detail.
+        rule = f"must not raise {_original_exception(certificate)}"
+    return oracles._matches_failure(
+        certificate.kind, rule, result, args, names, postconditions,
+        receiver_args, kwargs=certificate.kwargs,
+    )
 
-    if kind is OracleKind.CRASH:
-        original = _original_exception(certificate)
-        return (
-            result.outcome is Outcome.RAISED
-            and result.exception_type == original
-        )
 
-    if kind is OracleKind.TIMEOUT:
-        return result.outcome is Outcome.TIMEOUT
+def _repair_runs(
+    worker: Executor, target: str, receiver: Receiver | None, args: list[Any],
+    certificate: Certificate, timeout: float,
+) -> list[ExecResult]:
+    """Run the candidate with the keywords from the proof, never regenerated ones."""
+    times = (oracles.NONDETERMINISM_ATTEMPTS
+             if certificate.kind is OracleKind.NONDETERMINISM else 1)
+    return worker.call_many(target, args, times, timeout=timeout,
+                            receiver=receiver, kwargs=certificate.kwargs)
 
-    if kind is OracleKind.NON_FINITE:
-        return oracles.check_non_finite(result, args) is not None
 
-    if kind is OracleKind.POSTCONDITION:
-        if result.outcome is not Outcome.OK:
-            # It raises instead of returning a bad value. The stated property is
-            # no longer violated; whether raising is desirable is the reader's
-            # call, and the patch says so in its summary.
-            return False
-        found, _ = oracles.check_postconditions(
-            postconditions, result, args, names
-        )
-        return found is not None
-
-    return False
+def _replay_failure(
+    worker: Executor, target: str, receiver: Receiver | None, args: list[Any],
+    certificate: Certificate, postconditions: list[Condition], names: tuple[str, ...],
+    init_names: tuple[str, ...], timeout: float,
+) -> bool | None:
+    """Replay the recorded check. A harness failure is not evidence of a fix."""
+    try:
+        runs = _repair_runs(worker, target, receiver, args, certificate, timeout)
+    except ExecutorError:
+        return None
+    for result in runs:
+        if result.outcome is Outcome.HARD_CRASH or oracles.is_environment_error(result):
+            return None
+        if result.outcome is Outcome.TIMEOUT and certificate.kind is not OracleKind.TIMEOUT:
+            return None
+    if certificate.kind is OracleKind.NONDETERMINISM:
+        return oracles.outcomes_differ(runs)
+    return _still_failing(runs[0], certificate, postconditions, names, args,
+                          init_names, receiver.args if receiver else ())
 
 
 def _screen_siblings(
@@ -639,8 +654,10 @@ def _screen_siblings(
     init_names: tuple[str, ...],
     timeout: float,
     python: str | None,
+    *,
+    preconditions: list[Condition],
 ) -> list[tuple[Receiver | None, list[Any]]]:
-    """Narrow candidate siblings to those that really fail the same way.
+    """Narrow candidate siblings to admissible calls that fail the same way.
 
     Run against the unpatched source. A candidate that already worked tells us
     nothing about a patch's generality, because every patch "fixes" it.
@@ -653,17 +670,13 @@ def _screen_siblings(
     kept: list[tuple[Receiver | None, list[Any]]] = []
     try:
         for sib_receiver, args in candidates:
-            try:
-                result = worker.call(
-                    target, args, timeout=timeout, receiver=sib_receiver
-                )
-            except ExecutorError:
-                continue
-            if result.exception_type == "ReceiverConstructionFailed":
-                continue
-            if _still_failing(
-                result, certificate, postconditions, names, args, init_names,
-                tuple(sib_receiver.args) if sib_receiver else (),
+            admissible, _ = preconditions_hold(
+                preconditions, args, names, init_names,
+                sib_receiver.args if sib_receiver else (), kwargs=certificate.kwargs,
+            )
+            if admissible and _replay_failure(
+                worker, target, sib_receiver, args, certificate,
+                postconditions, names, init_names, timeout,
             ):
                 kept.append((sib_receiver, args))
     finally:
@@ -715,7 +728,7 @@ def propose(
         caller put a specific fix through the same four questions.
     """
     file_path = Path(path)
-    source = file_path.read_text(encoding="utf-8")
+    source = read_source(file_path)
     info = find_function(source, function, str(file_path))
     if info is None:
         raise ValueError(f"function not found: {function}")
@@ -724,7 +737,7 @@ def propose(
     owner = classes.get(info.owner or "")
     init = owner.init if owner is not None else None
     init_names = init.names if init is not None else ()
-    names = info.signature.names
+    names = certificate.parameter_names or info.signature.names
 
     spot = body_insertion_point(source, info, str(file_path))
     if spot is None:
@@ -738,6 +751,12 @@ def propose(
             compiled.append(compile_condition(text))
         except SpecSyntaxError:
             continue
+    # The certificate itself names the rule a proposed fix must address, even
+    # when the caller didn't also repeat it in `postconditions`.
+    if certificate.kind is OracleKind.POSTCONDITION and not any(
+        c.source == certificate.rule for c in compiled
+    ):
+        compiled.append(compile_condition(certificate.rule))
 
     compiled_pre: list[Condition] = []
     for text in preconditions or []:
@@ -766,30 +785,31 @@ def propose(
                             certificate=certificate)
     try:
         for call_receiver, args in pairs[:160]:
+            receiver_args = call_receiver.args if call_receiver else ()
             admissible, _ = preconditions_hold(
-                compiled_pre, args, names, init_names,
-                tuple(call_receiver.args) if call_receiver else (),
+                compiled_pre, args, names, init_names, receiver_args,
+                kwargs=certificate.kwargs,
             )
             if not admissible:
                 continue
             try:
-                result = original.call(
-                    info.qualified_name, args, timeout=timeout,
-                    receiver=call_receiver,
-                )
+                runs = _repair_runs(original, info.qualified_name, call_receiver,
+                                    args, certificate, timeout)
             except ExecutorError:
                 continue
-            if result.outcome is not Outcome.OK:
+            result = runs[0]
+            if result.outcome is not Outcome.OK or (len(runs) > 1 and oracles.outcomes_differ(runs)):
                 continue
             # "Handled correctly" means more than "did not raise". An input that
             # returned a value violating a stated postcondition, or a NaN, is
             # already broken, and a patch is *expected* to change it. Counting
             # it as working rejected the clamp fix for altering its own trigger:
             # apply_discount(1, 101) returned -0.01 without raising.
-            if oracles.check_non_finite(result, args) is not None:
+            if oracles.check_non_finite(result, args, receiver_args,
+                                       kwargs=certificate.kwargs) is not None:
                 continue
             violated, _ = oracles.check_postconditions(
-                compiled, result, args, names
+                compiled, result, args, names, receiver_args, kwargs=certificate.kwargs,
             )
             if violated is not None:
                 continue
@@ -821,6 +841,7 @@ def propose(
     sibling_calls = _screen_siblings(
         source, str(file_path), info.qualified_name, sibling_candidates,
         certificate, compiled, names, init_names, timeout, python,
+        preconditions=compiled_pre,
     )
 
     for patch in patches:
@@ -844,44 +865,35 @@ def propose(
 
         try:
             # 1. Is the proven failure gone?
-            trigger_result = worker.call(
-                info.qualified_name, certificate.args, timeout=timeout,
-                receiver=receiver,
+            failed = _replay_failure(
+                worker, info.qualified_name, receiver, certificate.args,
+                certificate, compiled, names, init_names, timeout,
             )
-            evidence.fixes_trigger = not _still_failing(
-                trigger_result, certificate, compiled, names,
-                certificate.args, init_names,
-                tuple(receiver.args) if receiver else (),
-            )
+            evidence.fixes_trigger = failed is False
+            if failed is None:
+                evidence.note = "could not verify the patched trigger"
 
             # 2. Does anything that worked now behave differently?
             for call_receiver, args, expected in baseline:
                 try:
-                    after = worker.call(
-                        info.qualified_name, args, timeout=timeout,
-                        receiver=call_receiver,
-                    )
+                    runs = _repair_runs(worker, info.qualified_name, call_receiver,
+                                        args, certificate, timeout)
                 except ExecutorError:
                     continue
                 evidence.checked += 1
-                actual = oracles.comparison_key(after)
-                if actual != expected:
-                    evidence.regressions.append((args, expected, actual))
+                for after in runs:
+                    actual = oracles.comparison_key(after)
+                    if actual != expected:
+                        evidence.regressions.append((args, expected, actual))
+                        break
 
             # 3. Does it cover the defect class, or only the one input?
             for sib_receiver, args in sibling_calls:
-                try:
-                    sibling = worker.call(
-                        info.qualified_name, args, timeout=timeout,
-                        receiver=sib_receiver,
-                    )
-                except ExecutorError:
-                    continue
                 evidence.siblings_total += 1
-                if not _still_failing(
-                    sibling, certificate, compiled, names, args, init_names,
-                    tuple(sib_receiver.args) if sib_receiver else (),
-                ):
+                if _replay_failure(
+                    worker, info.qualified_name, sib_receiver, args,
+                    certificate, compiled, names, init_names, timeout,
+                ) is False:
                     evidence.siblings_fixed += 1
         finally:
             worker.close()

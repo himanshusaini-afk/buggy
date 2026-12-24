@@ -47,7 +47,8 @@ def _ints() -> list[Any]:
         1, -1, 2, -2,
         True, False,                    # bool is an int; passing one is a real
                                         # caller mistake
-        10, 100, -100, 1000,
+        10, 99, 100, 101,               # both sides of a whole-percent cap
+        -100, 1000,
         sys.maxsize, -sys.maxsize - 1,
         2**64, -(2**64),
         2**200,                         # arbitrary precision finds quadratic

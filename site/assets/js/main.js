@@ -212,27 +212,24 @@ const $$ = (sel, ctx = document) => Array.from(ctx.querySelectorAll(sel));
   const PAUSE = (ms) => ({ pause: ms });
 
   const script = [
-    S('$ ', 'dim'), S("buggy investigate budget_usage -f budget.py\n", 'hl'),
+    S('$ ', 'dim'), S('buggy investigate unit_charge \\\n', 'hl'),
+    S('    -f examples/fulfillment/dispatch/billing/settlement.py\n', 'hl'),
     PAUSE(380),
-    S('\n'),
-    S('  budget_usage  '), S('(budget.py)\n', 'dim'),
-    PAUSE(200),
-    S('  ─────────────────────────────────────\n', 'dim'),
-    S('  status  '), S('proven\n', 'ok'),
+    S('\n  status      '), S('proven\n', 'ok'),
     PAUSE(260),
     S('\n  Certificate of failure\n', 'hl'),
-    S('    input      '), S('[0, 0]\n', 'warn'),
-    S('    broke      '), S('must not raise ZeroDivisionError\n', 'key'),
-    S('    detail     '), S('ZeroDivisionError: division by zero\n', 'bad'),
+    S('    input       '), S('[0, 0]\n', 'warn'),
+    S('    kwargs      '), S("{'quantum': 1}\n", 'warn'),
+    S('    broke       '), S('must not raise ZeroDivisionError\n', 'key'),
     PAUSE(340),
-    S('    ✓ admissible    '), S('the input satisfied every precondition\n', 'dim'),
+    S('    admissible  '), S('the input satisfied every precondition\n', 'dim'),
     PAUSE(220),
-    S('    ✓ sound         '), S('re-observed in a fresh process\n', 'dim'),
+    S('    sound       '), S('the failure recurred on a fresh execution\n', 'dim'),
     PAUSE(220),
-    S('    ✓ reproduced    '), S('3/3 re-runs failed identically\n', 'dim'),
+    S('    reproduced  '), S('3/3 re-runs failed identically\n', 'dim'),
     PAUSE(380),
     S('\n  Call it yourself to see it fail:\n', 'hl'),
-    S('    budget_usage(0, 0)\n', 'key'),
+    S('    unit_charge(0, 0, quantum=1)\n', 'key'),
   ];
 
   // Reduced motion: render it all at once, no typing.

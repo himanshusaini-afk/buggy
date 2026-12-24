@@ -24,7 +24,10 @@ import json
 import os
 import sys
 import traceback
-from types import ModuleType
+from importlib import import_module
+from importlib.machinery import ModuleSpec, SourceFileLoader
+from importlib.util import spec_from_file_location
+from types import CodeType, ModuleType
 from typing import Any
 
 PROTOCOL_VERSION = 1
@@ -211,6 +214,76 @@ def _build_receiver(namespace: dict, owner: Any, spec: dict | None) -> Any:
         ) from exc
 
 
+class _TargetSource(SourceFileLoader):
+    """A finder for one exact name, and its loader for the supplied source."""
+
+    def __init__(self, name: str, filename: str, source: str) -> None:
+        super().__init__(name, filename)
+        self.source = source
+        self.executed = False
+
+    def find_spec(self, fullname: str, path=None, target=None) -> ModuleSpec | None:
+        if fullname == self.name:
+            # SourceFileLoader recognises __init__.py, including at the root.
+            return spec_from_file_location(fullname, self.path, loader=self)
+        return None
+
+    def get_source(self, fullname: str) -> str:
+        return self.source
+
+    def get_code(self, fullname: str) -> CodeType:
+        # Neither read an old .pyc nor cache a patch under the real filename.
+        return self.source_to_code(self.source, self.get_filename(fullname))
+
+    def exec_module(self, module: ModuleType) -> None:
+        super().exec_module(module)
+        self.executed = True
+
+
+def _load_target(request: dict) -> ModuleType:
+    filename = request.get("filename", "<target>")
+    root = request.get("sys_path")
+    name = request.get("module")
+    if not name:
+        # Loose scripts can import siblings by filename. Synthetic sources
+        # need no file at all. Both can look themselves up in sys.modules.
+        if root and root not in sys.path:
+            sys.path.insert(0, root)
+        module = ModuleType("__buggy_target__")
+        module.__file__ = filename
+        if request.get("package_path"):
+            module.__path__ = [request["package_path"]]
+        sys.modules[module.__name__] = module
+        exec(compile(request["source"], filename, "exec"), module.__dict__)  # noqa: S102
+        return module
+
+    if sys.path[:1] != [root]:
+        sys.path.insert(0, root)
+    top = name.partition(".")[0]
+    top_file = getattr(sys.modules.get(top), "__file__", None)
+    if name in sys.modules or (top in sys.modules and (
+        not top_file or os.path.realpath(top_file) != os.path.join(root, top, "__init__.py")
+    )):
+        # Bootstrap may have loaded e.g. buggy.models, or a different package
+        # with the same name. Its re-exports can live anywhere in that package.
+        # Refresh only that tree in this worker; keep unrelated modules intact.
+        for cached in tuple(sys.modules):
+            if cached == top or cached.startswith(top + "."):
+                del sys.modules[cached]
+
+    loader = _TargetSource(name, os.path.realpath(filename), request["source"])
+    sys.meta_path.insert(0, loader)
+    try:
+        # A parent may import the target before import_module returns. Even
+        # that first import must execute the supplied source, exactly once.
+        module = import_module(name)
+        if not loader.executed:
+            raise ImportError(f"{name!r} was supplied by its package without executing {filename!r}")
+        return module
+    finally:
+        sys.meta_path.remove(loader)
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(add_help=False)
     parser.add_argument("--cpu-seconds", type=int, default=None)
@@ -252,58 +325,8 @@ def main() -> int:
             return 0
 
         elif op == "load":
-            filename = request.get("filename", "<target>")
-            # Package context, when the parent worked one out. Without
-            # __package__ set and the project root importable, any module in a
-            # package fails on its first `from .sibling import x` with
-            # "attempted relative import with no known parent package". That is
-            # most real Python: before this, 140 of 149 functions in buggy's own
-            # source were unanalysable for exactly that reason.
-            root = request.get("sys_path")
-            if root and root not in sys.path:
-                sys.path.insert(0, root)
-            module_name = request.get("module") or "__buggy_target__"
-            package_name = request.get("package")
-
-            # Load the real package before shadowing one of its modules.
-            # Registering our half-built module first breaks every sibling
-            # with a circular import back to it - `click.types` does
-            # `from .core import Parameter`, and `click.core` imports
-            # `click.types` - which took module load failures from 203 to
-            # 1536 across the wide set. Importing the package first means the
-            # siblings in sys.modules are the genuine ones, and only the
-            # module under test is replaced.
-            if package_name and package_name != module_name:
-                try:
-                    import importlib
-
-                    importlib.import_module(package_name)
-                except BaseException:  # noqa: BLE001
-                    # A package that will not import is the caller's problem to
-                    # hear about, which happens below when the source runs.
-                    pass
-            # Executed inside a real module object registered in sys.modules,
-            # not a bare dict. Plenty of modules reach for their own entry -
-            # `sys.modules[__name__]` is how a module installs a lazy
-            # __getattr__ or rewrites its own class - and the stdlib's
-            # calendar does exactly that, failing with
-            # KeyError: '__buggy_target__' against a bare namespace.
-            module = ModuleType(module_name)
-            module.__file__ = filename
-            if request.get("package"):
-                module.__package__ = request["package"]
-            if request.get("package_path"):
-                # A package's __init__.py needs __path__, or an import of one
-                # of its own submodules cannot be resolved. Registering the
-                # module without it sent pygments.formatters into unbounded
-                # recursion during its own lazy-loading and killed the
-                # interpreter outright.
-                module.__path__ = [request["package_path"]]
-            sys.modules[module_name] = module
-            namespace = module.__dict__
             try:
-                code = compile(request["source"], filename, "exec")
-                exec(code, namespace)  # noqa: S102 - executing the target is the job
+                namespace = _load_target(request).__dict__
                 loaded = True
                 emit({"event": "loaded",
                       "names": sorted(k for k in namespace if not k.startswith("__"))})
@@ -312,11 +335,14 @@ def main() -> int:
                 # environment problem, not a defect in the function under test,
                 # and the parent classifies it as such.
                 loaded = False
+                # On Python 3.15 format_exc() can re-import the failed parent
+                # to suggest a cause for ModuleNotFoundError. Report the stack
+                # and original exception without executing the initializer again.
+                kind, message = type(exc).__name__, str(exc)
+                frames = "".join(traceback.format_tb(exc.__traceback__, limit=-20))
                 emit({
-                    "event": "load_failed",
-                    "exception_type": type(exc).__name__,
-                    "message": str(exc),
-                    "traceback": traceback.format_exc(limit=20),
+                    "event": "load_failed", "exception_type": kind, "message": message,
+                    "traceback": f"Traceback (most recent call last):\n{frames}{kind}: {message}\n",
                 })
 
         elif op == "construct":

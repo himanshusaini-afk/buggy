@@ -12,6 +12,9 @@ The failure is baffling when it happens: `import argparse` breaks, because
 
 from __future__ import annotations
 
+import ast
+import keyword
+import math
 from dataclasses import dataclass, field
 from enum import Enum
 from typing import Any
@@ -129,6 +132,21 @@ class ClassInfo:
 # --- Receivers ---
 
 
+def _call_literal(value: Any) -> str:
+    """Python source for a call value, including non-finite floats in containers."""
+    if isinstance(value, float) and not math.isfinite(value):
+        return f"float({str(value)!r})"
+    if isinstance(value, list):
+        return "[" + ", ".join(map(_call_literal, value)) + "]"
+    if isinstance(value, tuple):
+        items = ", ".join(map(_call_literal, value))
+        return f"({items}{',' if len(value) == 1 else ''})"
+    if isinstance(value, dict):
+        items = (f"{_call_literal(k)}: {_call_literal(v)}" for k, v in value.items())
+        return "{" + ", ".join(items) + "}"
+    return repr(value)
+
+
 class ReceiverKind(str, Enum):
     NONE = "none"
     """A plain function, staticmethod or classmethod."""
@@ -160,7 +178,7 @@ class Receiver:
         if self.kind is ReceiverKind.EXPRESSION:
             return self.source or class_name
         if self.kind is ReceiverKind.CONSTRUCT:
-            return f"{class_name}({', '.join(repr(a) for a in self.args)})"
+            return f"{class_name}({', '.join(map(_call_literal, self.args))})"
         return class_name
 
     def to_payload(self) -> dict[str, Any]:
@@ -302,6 +320,32 @@ class Certificate:
     """How the object was built, for an instance method. The reproduction is
     `Cart([1, 2]).total(0)`, not `total(0)`; a certificate the reader cannot
     re-run is not evidence."""
+    kwargs: dict[str, Any] = field(default_factory=dict)
+    """Keywords actually supplied to the target, excluding omitted defaults."""
+    parameter_names: tuple[str, ...] = ()
+    """Positional parameter names corresponding to `args`, when known."""
+
+    def reproduce(self) -> str:
+        """The Python call to run after importing the function or its class."""
+        target = self.function
+        if self.receiver is not None and self.receiver.needed:
+            owner, _, method = target.rpartition(".")
+            built_on = self.receiver.render(owner)
+            if self.receiver.kind is ReceiverKind.EXPRESSION:
+                # Preserve the grouping of e.g. a conditional expression when
+                # applying attribute access to the receiver.
+                expr = ast.parse(built_on.strip(), mode="eval").body
+                target = ast.unparse(ast.Attribute(expr, method, ast.Load()))
+            else:
+                target = f"{built_on}.{method}"
+
+        arguments = [_call_literal(a) for a in self.args]
+        if all(name.isidentifier() and not keyword.iskeyword(name)
+               for name in self.kwargs):
+            arguments.extend(f"{k}={_call_literal(v)}" for k, v in self.kwargs.items())
+        else:
+            arguments.append(f"**{_call_literal(self.kwargs)}")
+        return f"{target}({', '.join(arguments)})"
 
 
 @dataclass

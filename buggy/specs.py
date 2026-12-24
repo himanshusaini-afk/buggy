@@ -258,10 +258,12 @@ def build_bindings(
     include_result: bool = False,
     receiver_names: tuple[str, ...] | list[str] = (),
     receiver_args: tuple[Any, ...] | list[Any] = (),
+    *,
+    kwargs: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """Bind parameter names to arguments positionally.
+    """Bind parameter names to the positional and keyword arguments supplied.
 
-    Mirrors how the executor calls the target (`fn(*args)`), so a condition
+    Mirrors how the executor calls the target (`fn(*args, **kwargs)`), so a condition
     sees exactly the values the function received. `args` is bound as a whole,
     which is the only way to write about a variadic call.
 
@@ -279,6 +281,9 @@ def build_bindings(
         if name.isidentifier():
             bindings[name] = value
     bindings["args"] = list(args)
+    if kwargs:
+        bindings.update((name, value) for name, value in kwargs.items()
+                        if name.isidentifier())
     if include_result:
         # `result` is reserved. A parameter genuinely named `result` keeps its
         # own value, and the caller reports that rather than resolving it here.
@@ -292,6 +297,8 @@ def preconditions_hold(
     names: tuple[str, ...],
     receiver_names: tuple[str, ...] = (),
     receiver_args: tuple[Any, ...] = (),
+    *,
+    kwargs: Mapping[str, Any] | None = None,
 ) -> tuple[bool, str | None]:
     """Whether an input is admissible under `conditions`.
 
@@ -307,7 +314,7 @@ def preconditions_hold(
         return True, None
     bindings = build_bindings(names, args, include_result=False,
                               receiver_names=receiver_names,
-                              receiver_args=receiver_args)
+                              receiver_args=receiver_args, kwargs=kwargs)
     for condition in conditions:
         outcome = condition.evaluate(bindings)
         if outcome.verdict is Verdict.FALSE:

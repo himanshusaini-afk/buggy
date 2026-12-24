@@ -29,15 +29,18 @@ writing files to it uninvited.
 
 from __future__ import annotations
 
+import ast
 import hashlib
+import inspect
 import json
 import sqlite3
-from dataclasses import dataclass
+from dataclasses import InitVar, dataclass, field, replace
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-from .models import Certificate, OracleKind, Receiver, ReceiverKind
+from .models import (Certificate, FunctionInfo, OracleKind, Outcome, ParamKind,
+                     Receiver, ReceiverKind, Verdict, _call_literal)
 
 __all__ = ["Store", "Finding", "RecheckResult", "DEFAULT_DIR",
            "project_root_for"]
@@ -116,6 +119,16 @@ CREATE INDEX IF NOT EXISTS idx_findings_status ON findings(status);
 CREATE INDEX IF NOT EXISTS idx_checks_finding ON checks(finding_id);
 """
 
+# Created on record, never on recall or recheck. Old databases and the shape
+# of their findings/checks rows need no migration, and old ids stay referable.
+_CALL_CONTEXT = """
+CREATE TABLE IF NOT EXISTS finding_calls (
+  finding_id      TEXT PRIMARY KEY REFERENCES findings(id),
+  kwargs_json     TEXT NOT NULL,
+  parameter_names TEXT NOT NULL
+)
+"""
+
 STATUS_OPEN = "open"
 STATUS_FIXED = "fixed"
 STATUS_REGRESSED = "regressed"
@@ -160,6 +173,15 @@ class Finding:
     status: str
     status_at: str
     fix_applied: str | None = None
+    kwargs: dict[str, Any] = field(default_factory=dict)
+    parameter_names: tuple[str, ...] = ()
+    keywords_recorded: bool = True
+    project_root: InitVar[Path | None] = None
+
+    def __post_init__(self, project_root: Path | None) -> None:
+        # The exporter may run from another cwd. Keep the lookup path out of
+        # serialised findings; the portable path in the evidence is `file`.
+        self._source_path = (project_root or Path()) / self.file
 
     def certificate(self) -> Certificate:
         """Rebuild a certificate, so the repair and oracle code can be reused.
@@ -174,17 +196,13 @@ class Finding:
             kind=OracleKind(self.kind),
             admissible_at=self.first_seen, sound_at=self.first_seen,
             reproducible_at=self.first_seen, detail=self.detail,
-            receiver=self.receiver,
+            receiver=self.receiver, kwargs=self.kwargs,
+            parameter_names=self.parameter_names,
         )
 
     def reproduce(self) -> str:
         """The call to paste into a REPL."""
-        call_args = ", ".join(repr(a) for a in self.args)
-        if self.receiver is not None and self.receiver.needed:
-            owner, _, method = self.function.rpartition(".")
-            return (f"{self.receiver.render(owner or self.function)}"
-                    f".{method}({call_args})")
-        return f"{self.function}({call_args})"
+        return self.certificate().reproduce()
 
 
 @dataclass
@@ -196,7 +214,7 @@ class RecheckResult:
 
     @property
     def is_regression(self) -> bool:
-        return self.outcome == STATUS_REGRESSED
+        return self.finding.status == STATUS_REGRESSED or self.outcome == STATUS_REGRESSED
 
 
 class Store:
@@ -253,14 +271,16 @@ class Store:
     # --- Recording ---
 
     @staticmethod
-    def identity(file: str, function: str, rule: str, args: list[Any]) -> str:
-        """A stable id for one defect.
-
-        Keyed on the failing call rather than on a timestamp, so investigating
-        the same function twice updates one row instead of accumulating
-        duplicates that would inflate every count.
-        """
+    def identity(file: str, function: str, rule: str, args: list[Any], *,
+                 kwargs: dict[str, Any] | None = None,
+                 receiver: Receiver | None = None) -> str:
+        """Keep the original positional id; extend it for a non-bare call."""
         material = "\x00".join([file, function, rule, _dumps(args)])
+        if kwargs or (receiver is not None and receiver.needed):
+            # Sort keyword names for deduplication, not for storage/replay.
+            context = [receiver.to_payload() if receiver and receiver.needed else None,
+                       sorted((kwargs or {}).items())]
+            material += "\x00" + _dumps(context)
         return hashlib.sha256(material.encode("utf-8")).hexdigest()[:16]
 
     def record(
@@ -277,18 +297,26 @@ class Store:
             worth acting on: the earlier fix did not hold.
         """
         rel = self._relative(certificate.file)
-        fid = self.identity(rel, certificate.function, certificate.rule,
-                            certificate.args)
+        key = (rel, certificate.function, certificate.rule, certificate.args)
+        receiver = certificate.receiver
+        fid = self.identity(*key, kwargs=certificate.kwargs, receiver=receiver)
+        legacy_id = self.identity(*key)
+        legacy = self.get(legacy_id)
+        if legacy is not None:
+            # Older versions keyed every receiver on the positional id. Adopt
+            # that row only for the receiver it actually retained. Never guess
+            # that a missing keyword used to have the newly observed value.
+            if self.identity(*key, kwargs=legacy.kwargs, receiver=legacy.receiver) == fid:
+                fid = legacy.id
+            elif fid == legacy_id:
+                # A legacy method already owns this id. Even a new bare call
+                # must not overwrite its evidence or sever its check history.
+                fid = hashlib.sha256(("bare\0" + legacy_id).encode()).hexdigest()[:16]
+        previous = legacy if fid == legacy_id else self.get(fid)
+        regression = previous is not None and previous.status in (STATUS_FIXED, STATUS_REGRESSED)
         now = _now()
 
-        row = self.db.execute(
-            "SELECT status, times_seen FROM findings WHERE id = ?", (fid,)
-        ).fetchone()
-
-        regression = bool(row) and row["status"] == STATUS_FIXED
-        receiver = certificate.receiver
-
-        if row is None:
+        if previous is None:
             self.db.execute(
                 "INSERT INTO findings (id, file, function, kind, rule, detail,"
                 " args_json, observed_json, receiver_json, preconditions,"
@@ -310,6 +338,13 @@ class Store:
                 (now, status, now, _dumps(certificate.observed),
                  certificate.detail, fid),
             )
+        self.db.execute(_CALL_CONTEXT)
+        self.db.execute(
+            "INSERT INTO finding_calls (finding_id, kwargs_json, parameter_names)"
+            " VALUES (?,?,?) ON CONFLICT(finding_id) DO UPDATE SET"
+            " kwargs_json = excluded.kwargs_json, parameter_names = excluded.parameter_names",
+            (fid, _dumps(certificate.kwargs), _dumps(certificate.parameter_names)),
+        )
         self.db.commit()
         return self.get(fid), regression  # type: ignore[return-value]
 
@@ -337,6 +372,14 @@ class Store:
 
     # --- Reading ---
 
+    def _select_findings(self) -> str:
+        if self.db.execute("SELECT 1 FROM sqlite_master WHERE type = 'table'"
+                           " AND name = 'finding_calls'").fetchone():
+            return ("SELECT findings.*, kwargs_json, parameter_names FROM findings"
+                    " LEFT JOIN finding_calls ON finding_id = findings.id")
+        return ("SELECT findings.*, NULL AS kwargs_json, NULL AS parameter_names"
+                " FROM findings")
+
     def _to_finding(self, row: sqlite3.Row) -> Finding:
         receiver = None
         if row["receiver_json"]:
@@ -350,6 +393,10 @@ class Store:
             id=row["id"], file=row["file"], function=row["function"],
             kind=row["kind"], rule=row["rule"], detail=row["detail"],
             args=json.loads(row["args_json"]),
+            kwargs=json.loads(row["kwargs_json"] or "{}"),
+            parameter_names=tuple(json.loads(row["parameter_names"] or "[]")),
+            keywords_recorded=row["kwargs_json"] is not None,
+            project_root=self.root,
             observed=json.loads(row["observed_json"]) if row["observed_json"] else None,
             receiver=receiver,
             preconditions=json.loads(row["preconditions"]),
@@ -360,7 +407,7 @@ class Store:
         )
 
     def get(self, finding_id: str) -> Finding | None:
-        row = self.db.execute("SELECT * FROM findings WHERE id = ?",
+        row = self.db.execute(self._select_findings() + " WHERE findings.id = ?",
                               (finding_id,)).fetchone()
         return self._to_finding(row) if row else None
 
@@ -386,7 +433,7 @@ class Store:
             params.append(status)
         where = f" WHERE {' AND '.join(clauses)}" if clauses else ""
         rows = self.db.execute(
-            f"SELECT * FROM findings{where} ORDER BY last_seen DESC", params
+            self._select_findings() + where + " ORDER BY last_seen DESC", params
         ).fetchall()
         return [self._to_finding(r) for r in rows]
 
@@ -420,95 +467,28 @@ class Store:
         the call again, so "fixed" means observed to pass, not inferred from a
         patch having been offered.
         """
-        from .executor import Executor, ExecutorError
-        from .inspection import find_function
-        from .repair import _still_failing
-        from .specs import compile_condition, SpecSyntaxError
-
         results: list[RecheckResult] = []
-
         for finding in self.findings(function=function):
-            path = self._absolute(finding.file)
-            if not path.exists():
-                results.append(self._settle(finding, STATUS_UNREACHABLE,
-                                            f"file is gone: {finding.file}"))
-                continue
-
-            source = path.read_text(encoding="utf-8")
-            try:
-                info = find_function(source, finding.function, str(path))
-            except Exception as exc:  # noqa: BLE001 - unparseable file
-                results.append(self._settle(finding, STATUS_UNREACHABLE,
-                                            f"cannot parse: {exc}"))
-                continue
-            if info is None:
-                results.append(self._settle(
-                    finding, STATUS_UNREACHABLE,
-                    f"function no longer exists: {finding.function}"))
-                continue
-
-            conditions = []
-            for text in finding.postconditions:
-                try:
-                    conditions.append(compile_condition(text))
-                except SpecSyntaxError:
-                    continue
-
-            try:
-                executor = Executor(source, filename=str(path),
-                                    timeout=timeout, python=python)
-            except ExecutorError as exc:
-                results.append(self._settle(finding, STATUS_UNREACHABLE,
-                                            str(exc)))
-                continue
-
-            try:
-                if executor.load_error is not None:
-                    results.append(self._settle(
-                        finding, STATUS_UNREACHABLE,
-                        f"module will not load: {executor.load_error.message}"))
-                    continue
-                result = executor.call(finding.function, finding.args,
-                                       timeout=timeout,
-                                       receiver=finding.receiver)
-            except ExecutorError as exc:
-                results.append(self._settle(finding, STATUS_UNREACHABLE,
-                                            str(exc)))
-                continue
-            finally:
-                executor.close()
-
-            certificate = finding.certificate()
-            still = _still_failing(
-                result, certificate, conditions, info.signature.names,
-                finding.args, (),
-                tuple(finding.receiver.args) if finding.receiver else (),
-            )
-
-            if still:
-                # A finding stays `regressed` until it actually passes again,
-                # not just until the next run. Downgrading it to
-                # `still_failing` on the second check would let a build go
-                # green while the defect is still there, which is the one thing
-                # this command exists to prevent.
-                outcome = (
-                    STATUS_REGRESSED
-                    if finding.status in (STATUS_FIXED, STATUS_REGRESSED)
-                    else "still_failing"
-                )
-                detail = f"{result.exception_type or 'returned'}: {result.message or result.value!r}"
-            else:
+            still, detail = _replay(finding, self._absolute(finding.file), timeout, python)
+            if still is None:
+                outcome = STATUS_UNREACHABLE
+            elif not still:
                 outcome = STATUS_FIXED
-                detail = (f"now returns {result.value!r}"
-                          if result.ok else f"now {result.outcome.value}")
+            elif finding.status in (STATUS_FIXED, STATUS_REGRESSED):
+                outcome = STATUS_REGRESSED
+            else:
+                outcome = "still_failing"
             results.append(self._settle(finding, outcome, detail))
-
         return results
 
     def _settle(self, finding: Finding, outcome: str,
                 detail: str | None) -> RecheckResult:
         """Log the check and move the finding's status to match."""
         self._log_check(finding.id, outcome, detail)
+        if outcome == STATUS_UNREACHABLE and finding.status in (STATUS_FIXED, STATUS_REGRESSED):
+            # Inconclusive replay doesn't erase the last observed fix or
+            # regression. The checks table records why we couldn't judge it.
+            return RecheckResult(finding, outcome, detail)
         status = {"still_failing": STATUS_OPEN}.get(outcome, outcome)
         self.db.execute(
             "UPDATE findings SET status = ?, status_at = ? WHERE id = ?",
@@ -517,6 +497,112 @@ class Store:
         self.db.commit()
         refreshed = self.get(finding.id) or finding
         return RecheckResult(refreshed, outcome, detail)
+
+
+def _legacy_keywords(finding: Finding, info: FunctionInfo) -> str | None:
+    if not finding.keywords_recorded:
+        keywords = [p.name for p in info.signature.parameters if p.kind is ParamKind.KEYWORD_ONLY]
+        if keywords:
+            return ("legacy trigger did not retain keyword arguments; cannot replay "
+                    + ", ".join(keywords))
+    return None
+
+
+def _binding_problem(finding: Finding, info: FunctionInfo) -> str | None:
+    """Check the call shape without importing the target in this process."""
+    if info.is_nested or info.is_property or info.kind.startswith("async"):
+        return "the recorded synchronous function is no longer callable as recorded"
+    if info.needs_receiver != bool(finding.receiver and finding.receiver.needed):
+        return "the recorded receiver no longer matches the method"
+    if problem := _legacy_keywords(finding, info):
+        return problem
+    params = [inspect.Parameter(p.name, getattr(inspect.Parameter, p.kind.name),
+                                default=None if p.has_default else inspect.Parameter.empty)
+              for p in info.signature.parameters]
+    try:
+        inspect.Signature(params).bind(*finding.args, **finding.kwargs)
+    except (ValueError, TypeError) as exc:
+        return f"recorded arguments no longer bind: {exc}"
+    return None
+
+
+def _replay(finding: Finding, path: Path, timeout: float,
+            python: str | None) -> tuple[bool | None, str]:
+    """Does this exact call still violate its rule? None means we couldn't judge."""
+    from . import oracles
+    from .executor import Executor, ExecutorError
+    from .inspection import AmbiguousFunctionError, find_function, read_source
+    from .repair import _still_failing
+    from .specs import SpecSyntaxError, compile_condition
+
+    try:
+        source = read_source(path)
+        info = find_function(source, finding.function, str(path))
+    except FileNotFoundError:
+        return None, f"file is gone: {finding.file}"
+    except AmbiguousFunctionError as exc:
+        return None, str(exc)
+    except (OSError, SyntaxError, ValueError) as exc:
+        return None, f"cannot read or parse {finding.file}: {exc}"
+    if info is None or info.qualified_name != finding.function:
+        return None, f"function no longer exists: {finding.function}"
+    problem = _binding_problem(finding, info)
+    if problem:
+        return None, problem
+
+    cert = finding.certificate()
+    try:
+        with Executor(source, filename=str(path), timeout=timeout, python=python) as executor:
+            if executor.load_error is not None:
+                return None, f"module will not load: {executor.load_error.message}"
+            # Nondeterminism is a statement about several calls, never one.
+            runs = executor.call_many(finding.function, finding.args,
+                                      5 if cert.kind is OracleKind.NONDETERMINISM else 1,
+                                      kwargs=finding.kwargs, receiver=finding.receiver)
+    except ExecutorError as exc:
+        return None, str(exc)
+
+    for run in runs:
+        if oracles.is_environment_error(run) or run.outcome is Outcome.HARD_CRASH:
+            return None, f"could not execute trigger: {run.exception_type}: {run.message}"
+        if run.outcome is Outcome.TIMEOUT and cert.kind is not OracleKind.TIMEOUT:
+            return None, run.message or "the replay timed out"
+        # A decorator or rebinding can change the runtime callable's signature
+        # even if the definition parsed above still accepts the arguments.
+        if run.exception_type == "TypeError" and f'File "{path}"' not in (run.traceback_text or ""):
+            return None, f"call did not enter target: {run.message}"
+
+    if cert.kind is OracleKind.NONDETERMINISM:
+        differs = oracles.outcomes_differ(runs)
+        return differs, ("outcomes differed" if differs else "outcomes agreed on five calls")
+
+    result = runs[0]
+    names = cert.parameter_names or info.signature.names
+    receiver_args = finding.receiver.args if finding.receiver else ()
+    if cert.kind in (OracleKind.POSTCONDITION, OracleKind.NON_FINITE):
+        if not result.value_is_usable:
+            reason = (f"return type {result.value_type} could not be transferred"
+                      if result.ok else f"{result.exception_type}: {result.message}")
+            return None, f"could not evaluate {cert.rule!r}: {reason}"
+        try:
+            condition = compile_condition(cert.rule)
+        except SpecSyntaxError as exc:
+            return None, f"could not evaluate {cert.rule!r}: {exc}"
+        # Only this certificate's rule is being tested. Another rule failing
+        # is not evidence of a regression; an unchecked rule isn't a fix.
+        _, [(_, judged)] = oracles.check_postconditions(
+            [condition], result, finding.args, names, receiver_args, kwargs=finding.kwargs)
+        if judged.verdict is Verdict.UNEVALUABLE:
+            return None, f"could not evaluate {cert.rule!r}: {judged.reason}"
+        if cert.kind is OracleKind.POSTCONDITION:
+            still = judged.verdict is Verdict.FALSE
+        else:
+            still = _still_failing(result, cert, [], names, finding.args, (), receiver_args)
+    else:
+        still = _still_failing(result, cert, [], names, finding.args, (), receiver_args)
+    detail = (f"now returns {result.value!r}" if result.ok
+              else f"{result.exception_type or result.outcome.value}: {result.message}")
+    return still, detail
 
 
 # --- pytest export ---
@@ -530,19 +616,59 @@ comes back fails a test instead of reaching production. Generated by:
     buggy export-tests
 
 Safe to edit. Re-running the command overwrites this file, so move anything you
-want to keep.
+want to keep. Run in the project's import environment (for a src layout,
+install the project or put its src directory on the Python path).
 """
 
 import math
-
-import pytest
+from importlib import import_module
 '''
 
 
-def _import_line(file: str) -> tuple[str, str]:
-    """Derive a module path from a stored file path."""
-    parts = Path(file).with_suffix("").parts
-    return ".".join(parts), Path(file).stem
+def _export_module(finding: Finding) -> str:
+    """Use the regular package name, independent of the database location."""
+    path = finding._source_path.resolve()
+    parts = path.relative_to(project_root_for(path)).with_suffix("").parts
+    return ".".join(parts[:-1] if path.name == "__init__.py" else parts)
+
+
+def _export_info(finding: Finding) -> FunctionInfo | None:
+    # Inspect old positional records with no binding names. Never import the
+    # user's code merely to generate a test.
+    from .inspection import find_function, read_source
+
+    try:
+        source = read_source(finding._source_path)
+        return find_function(source, finding.function, finding.file)
+    except (OSError, SyntaxError, ValueError):
+        return None
+
+
+def _export_postcondition(finding: Finding, call: str, names: tuple[str, ...]) -> list[str]:
+    from .specs import SAFE_NAMES, SpecSyntaxError, build_bindings, compile_condition
+
+    try:
+        condition = compile_condition(finding.rule)
+    except SpecSyntaxError as exc:
+        return [f"    raise AssertionError({str(exc)!r})"]
+    bindings = build_bindings(names, finding.args, kwargs=finding.kwargs)
+    missing = sorted(condition.names - bindings.keys() - SAFE_NAMES.keys() - {"result"})
+    if missing:
+        reason = "cannot evaluate stored rule: unknown name(s): " + ", ".join(missing)
+        return [f"    raise AssertionError({reason!r})"]
+    used = {k: v for k, v in bindings.items() if k in condition.names}
+    expr = ast.unparse(ast.parse(condition.source, mode="eval").body)
+    assertion = f"assert ({expr}), {f'{finding.function} broke {finding.rule}'!r}"
+    lines = [f"    result = {call}"]
+    if used:
+        # A separate scope lets parameters legitimately shadow names such as
+        # `float`, `math` or `result` without changing the call above.
+        lines.extend(["", f"    def check({', '.join(used)}):", f"        {assertion}", ""])
+        values = ", ".join(f"{k}={_call_literal(v)}" for k, v in used.items())
+        lines.append(f"    check({values})")
+    else:
+        lines.append(f"    {assertion}")
+    return lines
 
 
 def to_pytest(findings: list[Finding]) -> str:
@@ -556,55 +682,58 @@ def to_pytest(findings: list[Finding]) -> str:
     lines = [_HEADER]
     seen: set[str] = set()
 
-    by_module: dict[str, list[Finding]] = {}
-    for finding in findings:
-        module, _ = _import_line(finding.file)
-        by_module.setdefault(module, []).append(finding)
-
-    for module, group in sorted(by_module.items()):
-        roots = sorted({f.function.split(".")[0] for f in group})
-        lines.append(f"from {module} import {', '.join(roots)}")
-    lines.append("")
-
     for finding in findings:
         name = ("test_" + finding.function.replace(".", "_").lower()
-                + "_" + finding.kind + "_" + finding.id[:6])
+                + "_" + finding.kind + "_" + finding.id)
         if name in seen:
             continue
         seen.add(name)
 
-        call = finding.reproduce()
-        lines.append("")
-        lines.append(f"def {name}():")
-        lines.append(f'    """{finding.rule}')
-        lines.append("")
-        lines.append(f"    Proven {finding.first_seen[:10]}. "
-                     f"Trigger: {call}")
+        cert = finding.certificate()
+        doc = (f"{finding.rule}\n\nProven {finding.first_seen[:10]}. "
+               f"Trigger: {cert.reproduce()}")
         if finding.detail:
-            lines.append(f"    Observed: {finding.detail}")
-        lines.append('    """')
+            doc += f"\nObserved: {finding.detail}"
+        lines.extend(["", "", f"def {name}():", f"    {doc!r}"])
+        names = finding.parameter_names
+        if not finding.keywords_recorded or (finding.kind == "postcondition" and finding.args and not names):
+            info = _export_info(finding)
+            if info is not None:
+                if problem := _legacy_keywords(finding, info):
+                    lines.extend(["    from unittest import SkipTest", f"    raise SkipTest({problem!r})"])
+                    continue
+                names = names or info.signature.names
+        lines.append(f"    target_module = import_module({_export_module(finding)!r})")
+        if cert.receiver is not None and cert.receiver.kind is ReceiverKind.EXPRESSION:
+            # The worker resolves explicit receiver expressions (e.g. a factory
+            # call) in the target module, not in the caller's globals.
+            expr = f"eval({cert.receiver.source!r}, vars(target_module))"
+            receiver = replace(cert.receiver, source=expr)
+            call = replace(cert, receiver=receiver).reproduce()
+        else:
+            call = replace(cert, function="target_module." + cert.function).reproduce()
 
         kind = finding.kind
         if kind == "crash":
             exception = (finding.rule.removeprefix("must not raise ").strip()
                          or "Exception")
-            lines.append(f"    # Was raising {exception}.")
             lines.append("    try:")
             lines.append(f"        {call}")
-            lines.append(f"    except {exception} as exc:")
-            lines.append(f'        pytest.fail(f"{finding.function} still '
-                         f'raises {exception}: {{exc}}")')
+            lines.append("    except Exception as exc:")
+            lines.append(f"        if type(exc).__name__ == {exception!r}:")
+            lines.append("            import pytest")
+            message = f"{finding.function} still raises {exception}: "
+            lines.append(f"            pytest.fail({message!r} + str(exc))")
+            lines.append("        raise")
         elif kind == "non_finite":
-            lines.append(f"    result = {call}")
-            lines.append("    assert math.isfinite(result), (")
-            lines.append(f'        f"{finding.function} returned a non-finite '
-                         f'value: {{result!r}}")')
+            # The oracle records NaN and infinity under distinct rules. Moving
+            # from one to the other doesn't reproduce this particular finding.
+            other = "isinf" if cert.rule == "not math.isnan(result)" else "isnan"
+            lines.extend([f"    result = {call}",
+                          f"    assert math.isfinite(result) or math.{other}(result), "
+                          + repr(f"{finding.function} broke {cert.rule}")])
         elif kind == "postcondition":
-            condition = finding.rule
-            lines.append(f"    result = {call}")
-            lines.append(f"    assert {condition}, (")
-            lines.append(f'        f"{finding.function} broke '
-                         f'{condition!r}: result={{result!r}}")')
+            lines.extend(_export_postcondition(finding, call, names))
         elif kind == "timeout":
             lines.append("    # Was not terminating. Keep the bound tight so a")
             lines.append("    # regression fails fast rather than hanging CI.")
@@ -616,8 +745,14 @@ def to_pytest(findings: list[Finding]) -> str:
             lines.append("    thread.join(timeout=5)")
             lines.append("    assert done, "
                          f'"{finding.function} did not finish within 5s"')
+        elif kind == "nondeterminism":
+            lines.extend(["    import json", "", "    def observe():", "        try:",
+                          f"            value = {call}", "        except Exception as exc:",
+                          "            return 'raised', type(exc).__name__",
+                          "        return 'ok', json.dumps(value, sort_keys=True, default=repr)",
+                          "", "    assert len({observe() for _ in range(5)}) == 1, "
+                          + repr(finding.rule)])
         else:
-            lines.append(f"    # {kind}: assert whatever this should do now.")
-            lines.append(f"    {call}")
+            lines.append(f"    raise AssertionError({'Unknown rule kind: ' + kind!r})")
 
     return "\n".join(lines) + "\n"

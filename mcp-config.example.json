@@ -1,6 +1,6 @@
 {
   "//": "Copy ONE of these entries into your client's MCP config under the name 'buggy'. For Kiro that is .kiro/settings/mcp.json (per workspace) or ~/.kiro/settings/mcp.json (all workspaces).",
-  "//2": "buggy_repair is deliberately absent from every autoApprove list below. It writes nothing, but a patch is a change to your code and deserves a human glance.",
+  "//2": "Only inventory and recall are auto-approved: neither runs target code. Review other calls first; investigate, repair, scan (including directories), and recheck can import and execute your code.",
   "mcpServers": {
     "buggy": {
       "//": "Use this when the package is installed and on PATH.",
@@ -10,24 +10,18 @@
       "disabled": false,
       "autoApprove": [
         "buggy_functions",
-        "buggy_investigate",
-        "buggy_scan",
-        "buggy_recall",
-        "buggy_recheck"
+        "buggy_recall"
       ]
     },
     "buggy-venv": {
-      "//": "Recommended. An absolute path into a virtualenv needs no PATH changes, and sidesteps the TypeScript package, which installs a binary with the same name. Create it with: python3 -m venv ~/.buggy-venv && ~/.buggy-venv/bin/pip install -e /path/to/debugger/buggy-py",
+      "//": "Recommended. An absolute path into a virtualenv needs no PATH changes, and sidesteps the TypeScript package, which installs a binary with the same name. Create it with: python3 -m venv ~/.buggy-venv && ~/.buggy-venv/bin/pip install -e /path/to/debugger",
       "command": "/absolute/path/to/.buggy-venv/bin/buggy-mcp",
       "args": [],
       "env": {},
       "disabled": true,
       "autoApprove": [
         "buggy_functions",
-        "buggy_investigate",
-        "buggy_scan",
-        "buggy_recall",
-        "buggy_recheck"
+        "buggy_recall"
       ]
     },
     "buggy-from-source": {
@@ -36,16 +30,13 @@
       "command": "python3",
       "args": [
         "-c",
-        "import sys; sys.path.insert(0, '/absolute/path/to/debugger/buggy-py'); from buggy import mcp; sys.exit(mcp.main())"
+        "import sys; sys.path.insert(0, '/absolute/path/to/debugger'); from buggy import mcp; sys.exit(mcp.main())"
       ],
       "env": {},
       "disabled": true,
       "autoApprove": [
         "buggy_functions",
-        "buggy_investigate",
-        "buggy_scan",
-        "buggy_recall",
-        "buggy_recheck"
+        "buggy_recall"
       ]
     }
   }
